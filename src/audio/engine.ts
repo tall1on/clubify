@@ -190,7 +190,11 @@ export class AudioEngine extends EventEmitter {
       getPreset(presetId) ?? this.customPresets.find((candidate) => candidate.id === presetId);
     if (!preset) throw new Error(`Unknown preset: ${presetId}`);
     this.config.presetId = preset.id;
-    this.config.effects = clampParams({ ...preset.params });
+    // Switching sounds must never reset a quiet or muted output.
+    this.config.effects = clampParams({
+      ...preset.params,
+      outputGainDb: this.config.effects.outputGainDb,
+    });
     this.dsp.setParams(this.config.effects);
     this.scheduleSave();
     this.emitStatus();
@@ -228,7 +232,7 @@ export class AudioEngine extends EventEmitter {
 
   setEffects(patch: Partial<DspParams>): void {
     this.config.effects = mergeEffects(this.config.effects, patch);
-    this.config.presetId = "custom";
+    if (Object.keys(patch).some((key) => key !== "outputGainDb")) this.config.presetId = "custom";
     this.dsp.setParams(this.config.effects);
     this.scheduleSave();
     this.emitStatus();

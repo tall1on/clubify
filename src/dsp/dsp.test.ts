@@ -7,6 +7,7 @@ import { Limiter } from "./limiter.js";
 import { Reverb } from "./reverb.js";
 import { Saturation } from "./saturation.js";
 import { DspChain } from "./chain.js";
+import { OUTPUT_MUTE_DB } from "../shared/types.js";
 import {
   DEFAULT_PRESET_ID,
   PRESETS,
@@ -220,8 +221,26 @@ describe("presets", () => {
 });
 
 describe("chain", () => {
+  it.each([true, false])("attenuates the final mix and mutes with effectsEnabled=%s", (effectsEnabled) => {
+    const params = { ...defaultEffects(), effectsEnabled, outputGainDb: 0 };
+    const reference = new DspChain(SR, params, 256);
+    const quiet = new DspChain(SR, { ...params, outputGainDb: -60 }, 256);
+    const render = (chain: DspChain) => {
+      const left = Float32Array.from({ length: 256 }, (_, i) => Math.sin(i / 5));
+      const right = left.map((sample) => -sample);
+      chain.processBlock(left, right, 256);
+      return [...left, ...right];
+    };
+    const full = render(reference);
+    expect(Math.max(...full)).toBeGreaterThan(0.01);
+    render(quiet).forEach((sample, i) => expect(sample).toBeCloseTo(full[i]! * 0.001, 8));
+    quiet.setParams({ ...params, outputGainDb: OUTPUT_MUTE_DB });
+    render(quiet); // Allow one block for the fade.
+    expect(render(quiet).every((sample) => sample === 0)).toBe(true);
+  });
+
   it("passes the dry signal through untouched when bypassed", () => {
-    const params = { ...PRESETS[0]!.params, effectsEnabled: false };
+    const params = { ...PRESETS[0]!.params, effectsEnabled: false, outputGainDb: 0 };
     const chain = new DspChain(SR, params, 256);
     const latency = chain.latencyFrames;
     expect(latency).toBeGreaterThan(0);

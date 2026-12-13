@@ -64,7 +64,9 @@ Main controls: bass, saturation, room level, room distance, compression, output 
 
 Additional controls: input trim, bass corner, low-mid scoop and frequency, PA presence and frequency, air damping, stereo width, early reflections, reverb size, damping, predelay and ducking, compressor threshold and ratio, safety buffer, auto level, and output device.
 
-Auto level slowly normalizes quiet captures toward a music-ready level. It is on by default and can be disabled in the routing panel.
+**Output** goes down to mute. Attenuation stays active in bypass, and switching presets keeps your Output setting. Positive gain applies only with effects enabled.
+
+**Auto level** can boost quiet captures by up to 12 dB, partly counteracting changes to Spotify's volume. It defaults to off for new configurations. Existing users can turn it off in the routing panel.
 
 The safety buffer defaults to 48 ms. Raise it if the machine underruns, or lower it for lower latency. The reported buffer is the jitter queue; total latency also includes capture, DSP, and output.
 
@@ -129,7 +131,7 @@ The tap captures Spotify's render stream at its native rate (often 44.1 kHz) and
 4. Set the headphones/speakers device to a rate you like; 44.1 kHz is the shortest path, 48 kHz is also fine with the tap.
 5. Disable audio enhancements on the output device.
 6. Start Clubify; the UI shows the engine rate and the capture feed (`f32`).
-7. For a bit-transparent check, select **Clean** or bypass; auto level is not applied while effects are off.
+7. For a bit-transparent check, select **Clean** or bypass and set **Output** to 0 dB. Auto level is inactive while effects are off.
 
 With the tap, Spotify's stream stays in float32 through the DSP; Clubify only resamples when the tap rate differs from the output rate (for example 44.1 kHz to 48 kHz).
 

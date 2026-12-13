@@ -115,7 +115,7 @@ export function defaultConfig(): AppConfig {
     spotifyImageName: "Spotify.exe",
     outputDeviceName: null,
     targetBufferMs: DEFAULT_BUFFER_MS,
-    autoGain: true,
+    autoGain: false,
   };
 }
 

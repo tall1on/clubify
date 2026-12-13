@@ -4,7 +4,7 @@ import { EarlyReflections } from "./early-reflections.js";
 import { Limiter } from "./limiter.js";
 import { Reverb } from "./reverb.js";
 import { Saturation } from "./saturation.js";
-import type { DspParams } from "../shared/types.js";
+import { OUTPUT_MUTE_DB, type DspParams } from "../shared/types.js";
 
 const SMOOTHING = 0.18;
 const HEADROOM_TRIM = 0.5;
@@ -67,12 +67,14 @@ export class DspChain {
   private smoothReverbDamping = 0.45;
   private smoothReverbPredelayMs = 20;
   private smoothReverbDuck = 0;
-  private smoothOutputGain = 1;
+  private smoothBoost = 1;
+  private outputLevel: number;
   private smoothWet = 1;
 
   constructor(sampleRate: number, initialParams: DspParams, maxBlockFrames: number) {
     this.sampleRate = sampleRate;
     this.params = initialParams;
+    this.outputLevel = outputLevel(initialParams.outputGainDb);
     this.compressor = new Compressor(sampleRate);
     this.saturation = new Saturation(sampleRate);
     this.earlyReflections = new EarlyReflections(sampleRate);
@@ -238,7 +240,8 @@ export class DspChain {
       right[index] = right[index]! * directGain + wetRightValue;
     }
 
-    const outputGain = this.smoothOutputGain * HEADROOM_MAKEUP;
+    // Keep positive FX gain inside the limiter. Attenuate both paths after mixing.
+    const outputGain = this.smoothBoost * HEADROOM_MAKEUP;
     for (let index = 0; index < frames; index += 1) {
       left[index] = left[index]! * outputGain;
       right[index] = right[index]! * outputGain;
@@ -247,10 +250,15 @@ export class DspChain {
 
     const wet = this.smoothWet;
     const dry = 1 - wet;
+    const target = outputLevel(this.params.outputGainDb);
+    // Ramp over one block to avoid clicks, reaching exact silence at mute.
+    const delta = this.outputLevel - target;
     for (let index = 0; index < frames; index += 1) {
-      left[index] = this.dryLeft[index]! * dry + left[index]! * wet;
-      right[index] = this.dryRight[index]! * dry + right[index]! * wet;
+      const level = target + delta * ((frames - index - 1) / frames);
+      left[index] = (this.dryLeft[index]! * dry + left[index]! * wet) * level;
+      right[index] = (this.dryRight[index]! * dry + right[index]! * wet) * level;
     }
+    this.outputLevel = target;
   }
 
   private updateSmoothedValues(coefficient: number): void {
@@ -296,7 +304,7 @@ export class DspChain {
       coefficient,
     );
     this.smoothReverbDuck = smooth(this.smoothReverbDuck, params.reverbDuck, coefficient);
-    this.smoothOutputGain = smooth(this.smoothOutputGain, dbToGain(params.outputGainDb), coefficient);
+    this.smoothBoost = smooth(this.smoothBoost, dbToGain(Math.max(0, params.outputGainDb)), coefficient);
     this.smoothWet = smooth(this.smoothWet, params.effectsEnabled ? 1 : 0, coefficient);
   }
 
@@ -341,6 +349,10 @@ export class DspChain {
 
 function smooth(current: number, target: number, coefficient: number): number {
   return current + (target - current) * coefficient;
+}
+
+function outputLevel(db: number): number {
+  return db <= OUTPUT_MUTE_DB ? 0 : dbToGain(Math.min(0, db));
 }
 
 export function dbToGain(db: number): number {

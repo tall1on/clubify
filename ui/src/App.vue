@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { storeToRefs } from "pinia";
+import { OUTPUT_MUTE_DB } from "../../src/shared/types";
 import BrandMark from "./components/BrandMark.vue";
 import LevelMeter from "./components/LevelMeter.vue";
 import LicensesPanel from "./components/LicensesPanel.vue";
@@ -241,10 +242,10 @@ onBeforeUnmount(() => engine.disconnect());
         <RangeSlider
           label="Output"
           :value="effects.outputGainDb"
-          :min="-18"
+          :min="OUTPUT_MUTE_DB"
           :max="9"
           :step="0.5"
-          suffix=" dB"
+          :display="(value) => value <= OUTPUT_MUTE_DB ? 'Muted' : value.toFixed(1) + ' dB'"
           @change="(value) => engine.setEffects({ outputGainDb: value })"
         />
       </div>
@@ -281,7 +282,7 @@ onBeforeUnmount(() => engine.disconnect());
         <label class="toggle-row">
           <span>
             <strong>Auto level</strong>
-            <small>Match quiet captures to a club-ready level</small>
+            <small>Can boost quiet Spotify audio by up to 12 dB</small>
           </span>
           <input type="checkbox" :checked="config.autoGain" @change="onAutoGainChange" />
         </label>

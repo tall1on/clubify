@@ -1,4 +1,4 @@
-import type { DspParams, Preset } from "./types.js";
+import { OUTPUT_MUTE_DB, type DspParams, type Preset } from "./types.js";
 
 const base: DspParams = {
   effectsEnabled: true,
@@ -226,6 +226,6 @@ export function clampParams(params: DspParams): DspParams {
     reverbDamping: clamp(params.reverbDamping, 0, 1, 0.45),
     reverbPredelayMs: clamp(params.reverbPredelayMs, 0, 60, 20),
     reverbDuck: clamp(params.reverbDuck, 0, 1, 0),
-    outputGainDb: clamp(params.outputGainDb, -18, 9, 0),
+    outputGainDb: clamp(params.outputGainDb, OUTPUT_MUTE_DB, 9, 0),
   };
 }

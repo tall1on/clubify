@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { clampParams, defaultEffects } from "../shared/presets.js";
-import type { Preset } from "../shared/types.js";
+import { OUTPUT_MUTE_DB, type Preset } from "../shared/types.js";
 import {
   customPresetsPath,
   loadConfig,
@@ -34,6 +34,15 @@ function customPreset(id: string, name: string, patch: { bassDb?: number; reverb
     custom: true,
   };
 }
+
+it("defaults auto level off and preserves saved mute and auto level", () => {
+  const config = loadConfig();
+  expect(config.autoGain).toBe(false);
+  config.effects.outputGainDb = OUTPUT_MUTE_DB;
+  config.autoGain = true;
+  saveConfig(config);
+  expect(loadConfig()).toMatchObject({ autoGain: true, effects: { outputGainDb: OUTPUT_MUTE_DB } });
+});
 
 describe("custom presets", () => {
   it("persists and reloads manually saved presets", () => {

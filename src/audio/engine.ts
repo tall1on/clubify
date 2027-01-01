@@ -1,5 +1,4 @@
 import { EventEmitter } from "node:events";
-import { DspChain } from "../dsp/chain.js";
 import {
   DEFAULT_BUFFER_MS,
   DEFAULT_SAMPLE_RATE,
@@ -22,6 +21,7 @@ import { PRESETS, clampParams, getPreset } from "../shared/presets.js";
 import { BlockAssembler, interleavedToBuffer, silentPcm } from "./pcm.js";
 import { PlaybackQueue } from "./playback-queue.js";
 import { SpotifyCapture } from "./spotify-capture.js";
+import { createClubEffects, type ClubEffects } from "./club-effects.js";
 import { findSpotifyPids } from "./spotify-discovery.js";
 import { WasapiOutput } from "./wasapi-output.js";
 import {
@@ -70,7 +70,7 @@ interface NativeOutputStats {
 export class AudioEngine extends EventEmitter {
   private readonly config: AppConfig;
   private customPresets: Preset[];
-  private dsp: DspChain;
+  private dsp: ClubEffects;
   private readonly output = new WasapiOutput();
   private readonly capture = new SpotifyCapture();
   private assembler = new BlockAssembler(DSP_BLOCK_FRAMES);
@@ -131,7 +131,7 @@ export class AudioEngine extends EventEmitter {
     this.customPresets = loadCustomPresets();
     this.targetFrames = Math.round((config.targetBufferMs * this.sampleRate) / 1000);
     this.maxPushFrames = this.computeMaxPushFrames();
-    this.dsp = new DspChain(this.sampleRate, config.effects, DSP_BLOCK_FRAMES);
+    this.dsp = createClubEffects(this.sampleRate, config.effects);
   }
 
   get configSnapshot(): AppConfig {
@@ -358,7 +358,7 @@ export class AudioEngine extends EventEmitter {
     this.targetFrames = Math.round((this.config.targetBufferMs * next) / 1_000);
     this.maxPushFrames = this.computeMaxPushFrames();
     this.allocatePumpScratch();
-    this.dsp = new DspChain(next, this.config.effects, DSP_BLOCK_FRAMES);
+    this.dsp = createClubEffects(next, this.config.effects);
     this.queue.clear();
     this.resetDrift();
     if (this.capture.active) {
@@ -673,7 +673,7 @@ export class AudioEngine extends EventEmitter {
     } else {
       this.autoGain += (1 - this.autoGain) * 0.05;
     }
-    this.dsp.processBlock(left, right, frames);
+    this.dsp.process(left.subarray(0, frames), right.subarray(0, frames));
     this.updateLevel(left, right, frames);
     this.queue.pushInterleaved(left, right, frames);
     this.enforceStartupTrim();

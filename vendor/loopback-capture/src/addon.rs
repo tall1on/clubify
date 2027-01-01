@@ -2,9 +2,12 @@
 // `#[js_function(0)]` constructors; the expansion is sound, only noisy.
 #![allow(clippy::zero_repeat_side_effects)]
 
-use crate::capture::{lock, AudioSink, CaptureMode, CaptureOptions, Mailbox, Session};
+use crate::{
+    capture::{lock, AudioSink, CaptureMode, CaptureOptions, Mailbox, Session},
+    dsp::{DspChain, DspParams, MAX_BLOCK},
+};
 use napi::{
-    bindgen_prelude::{Buffer, Function},
+    bindgen_prelude::{Buffer, Float32Array, Function},
     threadsafe_function::{ErrorStrategy, ThreadsafeFunction, ThreadsafeFunctionCallMode},
     CallContext, Env, Error, JsBoolean, JsFunction, JsNumber, JsObject, JsString, JsUndefined,
     JsUnknown, Property, Result, Status, ValueType,
@@ -602,6 +605,94 @@ fn last_error(ctx: CallContext) -> Result<Option<String>> {
         .and_then(|session| session.error()))
 }
 
+fn effect_params(params: &JsObject) -> Result<DspParams> {
+    let number = |name: &str| -> Result<f64> {
+        let value = params.get_named_property::<JsNumber>(name)?.get_double()?;
+        if value.is_finite() {
+            Ok(value)
+        } else {
+            Err(Error::new(
+                Status::InvalidArg,
+                format!("{name} must be a finite number"),
+            ))
+        }
+    };
+    Ok(DspParams {
+        effects_enabled: params
+            .get_named_property::<JsBoolean>("effectsEnabled")?
+            .get_value()?,
+        input_gain_db: number("inputGainDb")?,
+        bass_db: number("bassDb")?,
+        bass_frequency: number("bassFrequency")?,
+        sub_harmonics: number("subHarmonics")?,
+        low_mid_cut_db: number("lowMidCutDb")?,
+        low_mid_frequency: number("lowMidFrequency")?,
+        presence_db: number("presenceDb")?,
+        presence_frequency: number("presenceFrequency")?,
+        air_damping_hz: number("airDampingHz")?,
+        width: number("width")?,
+        distance: number("distance")?,
+        saturation: number("saturation")?,
+        compression: number("compression")?,
+        threshold_db: number("thresholdDb")?,
+        ratio: number("ratio")?,
+        early_reflections: number("earlyReflections")?,
+        reverb_mix: number("reverbMix")?,
+        reverb_size: number("reverbSize")?,
+        reverb_damping: number("reverbDamping")?,
+        reverb_predelay_ms: number("reverbPredelayMs")?,
+        reverb_duck: number("reverbDuck")?,
+        output_gain_db: number("outputGainDb")?,
+    })
+}
+
+#[js_function(2)]
+fn effects_constructor(ctx: CallContext) -> Result<JsUndefined> {
+    let sample_rate = ctx.get::<JsNumber>(0)?.get_double()?;
+    if !(8_000.0..=192_000.0).contains(&sample_rate) {
+        return Err(Error::new(
+            Status::InvalidArg,
+            "sampleRate must be between 8000 and 192000",
+        ));
+    }
+    let params = effect_params(&ctx.get::<JsObject>(1)?)?;
+    let mut this: JsObject = ctx.this()?;
+    ctx.env
+        .wrap(&mut this, DspChain::new(sample_rate, params))?;
+    ctx.env.get_undefined()
+}
+
+#[js_function(1)]
+fn effects_set_params(ctx: CallContext) -> Result<JsUndefined> {
+    let params = effect_params(&ctx.get::<JsObject>(0)?)?;
+    let this: JsObject = ctx.this()?;
+    ctx.env.unwrap::<DspChain>(&this)?.set_params(params);
+    ctx.env.get_undefined()
+}
+
+#[js_function(2)]
+fn effects_process(ctx: CallContext) -> Result<JsUndefined> {
+    let mut left = ctx.get::<Float32Array>(0)?;
+    let mut right = ctx.get::<Float32Array>(1)?;
+    if left.len() != right.len() || left.len() > MAX_BLOCK {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!("channels must have the same length, at most {MAX_BLOCK} frames"),
+        ));
+    }
+    let (left_range, right_range) = (left.as_ptr_range(), right.as_ptr_range());
+    if left_range.start < right_range.end && right_range.start < left_range.end {
+        return Err(Error::new(
+            Status::InvalidArg,
+            "channels must not share memory",
+        ));
+    }
+    let this: JsObject = ctx.this()?;
+    let chain = ctx.env.unwrap::<DspChain>(&this)?;
+    chain.process(left.as_mut(), right.as_mut());
+    ctx.env.get_undefined()
+}
+
 #[module_exports]
 fn init(mut exports: JsObject, env: Env) -> Result<()> {
     let mut properties = vec![
@@ -618,6 +709,13 @@ fn init(mut exports: JsObject, env: Env) -> Result<()> {
     let constructor: JsFunction = env.define_class("LoopbackCapture", constructor, &properties)?;
     exports.set_named_property("LoopbackCapture", constructor)?;
     exports.set_named_property("supportsFloat32", true)?;
+    let effects_properties = vec![
+        Property::new("setParams")?.with_method(effects_set_params),
+        Property::new("process")?.with_method(effects_process),
+    ];
+    let effects_constructor: JsFunction =
+        env.define_class("ClubEffects", effects_constructor, &effects_properties)?;
+    exports.set_named_property("ClubEffects", effects_constructor)?;
     #[cfg(target_os = "windows")]
     {
         exports.set_named_property("supportsTap", true)?;

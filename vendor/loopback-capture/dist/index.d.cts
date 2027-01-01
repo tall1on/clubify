@@ -74,6 +74,12 @@ type AudioOutput = {
   stop: () => void;
   readonly isOpen: boolean;
 };
+type ClubEffects = {
+  /** Glides to new parameters; every field of Clubify's DspParams is required. */
+  setParams: (params: object) => void;
+  /** Processes up to 256 frames in place. */
+  process: (left: Float32Array, right: Float32Array) => void;
+};
 type Addon = {
   /** True when this build supports startWithFormat and 32-bit float capture. */
   supportsFloat32?: boolean;
@@ -90,6 +96,10 @@ type Addon = {
   AudioOutput?: {
     new (): AudioOutput;
   };
+  /** Clubify fork: the club effect chain. */
+  ClubEffects: {
+    new (sampleRate: number, params: object): ClubEffects;
+  };
   LoopbackCapture: {
     new (): LoopbackCapture;
   };
@@ -103,6 +113,10 @@ declare const _default: {
   preferredOutputRate?: (deviceName: string | null) => number;
   AudioOutput?: {
     new (): AudioOutput;
+  };
+  /** Clubify fork: the club effect chain. */
+  ClubEffects: {
+    new (sampleRate: number, params: object): ClubEffects;
   };
   LoopbackCapture: {
     new (): LoopbackCapture;

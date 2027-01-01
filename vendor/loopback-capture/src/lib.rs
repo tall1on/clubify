@@ -1,6 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod capture;
+pub mod dsp;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "windows")]

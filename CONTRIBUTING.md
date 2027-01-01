@@ -120,7 +120,6 @@ Project layout:
 ```text
 src/
   audio/        capture, discovery, output, queue, engine orchestration
-  dsp/          biquad, saturation, compressor, reverb, limiter, chain
   server/       config storage and localhost control server
   shared/       protocol types and presets
 ui/             Vue 3 + Pinia + Vite control UI
@@ -128,6 +127,7 @@ src-tauri/      Tauri 2 shell, tray menu, autostart, engine lifecycle
 scripts/        production engine packaging and license generation
 licenses/       curated license-text overrides for packages that ship without a license file
 vendor/         vendored loopback-capture fork (Rust addon, tap reader/injector)
+                and the club effect chain in loopback-capture/src/dsp
 vendor/spotify-tap/  synced copy of the external MIT spotify-tap project (injected render tap)
 ```
 
@@ -224,6 +224,7 @@ Check `%LOCALAPPDATA%\com.clubify.audio\logs\updater.log`. A 404 there means the
 - The preferred path injects a small unsigned DLL into Spotify. Antivirus/EDR may block it and Spotify updates may break the hook. The DLL remains loaded until Spotify restarts, so a Clubify update may need a Spotify restart. The process-loopback fallback with a virtual/silent endpoint remains.
 - Output is float32 stereo at the output device's preferred rate. The tap reader resamples Spotify's render rate (often 44.1 kHz) to that rate with a windowed-sinc resampler; the fallback uses WASAPI `AUTOCONVERTPCM`.
 - Spotify's volume slider sets the WASAPI stream volume (`IAudioStreamVolume`), which Windows applies after the tap point and which other processes cannot read. The tap DLL publishes it, multiplied by the mixer session volume, and the native output applies it behind the DSP and the ring. Applying it before the DSP would let auto level and the compressor undo it.
+- The effect chain is Rust (`vendor/loopback-capture/src/dsp`), called by the engine through the addon's `ClubEffects` class. Keep the build on the baseline x86-64 target: never set `target-cpu`. Hot loops are compiled a second time with AVX2 and selected at runtime with `is_x86_feature_detected!`; a test checks that both versions return identical samples. `DspParams` in `src/shared/types.ts` and `dsp/chain.rs` must stay in sync.
 - Capture uses the vendored `loopback-capture` fork in `vendor/loopback-capture` and the injected DLL in `vendor/spotify-tap`. Both are pinned; upstream changes need to be merged manually. Rebuild them with `npm run build:capture` after changing the Rust source.
 - Total latency is typically above the 30 ms target because of shared-mode WASAPI, the tap/resampler or virtual cable, the jitter queue, and the limiter lookahead. Lower the safety buffer to trade stability for latency.
 - The control server has no authentication because it binds to localhost. Do not expose port 8787.

@@ -47,7 +47,10 @@ use windows::{
     },
 };
 
-use crate::capture::{AudioSink, Session};
+use crate::{
+    capture::{AudioSink, Session},
+    dsp::fir::{self, Kernel},
+};
 
 const MAGIC: u32 = 0x5054_5053; // "SPTP"
 const VERSION_V1: u32 = 1;
@@ -67,11 +70,6 @@ const RATE_SWITCH_HITS: u32 = 2;
 const PASSTHROUGH_TOLERANCE: f64 = 0.001;
 const INJECT_TIMEOUT: u32 = 15_000;
 const ERR_OTHER_OWNER: u32 = 20;
-const RESAMPLE_TAPS: usize = 64;
-const RESAMPLE_HALF: usize = RESAMPLE_TAPS / 2;
-const RESAMPLE_PHASES: usize = 512;
-const RESAMPLE_CUTOFF: f64 = 0.95;
-const KAISER_BETA: f64 = 8.6;
 const VOLUME_VALID: u64 = 1 << 32;
 
 #[derive(Clone, Copy, Debug)]
@@ -691,19 +689,20 @@ impl RateProbe {
 struct Resampler {
     step: f64,
     position: f64,
-    left: VecDeque<f32>,
-    right: VecDeque<f32>,
-    kernel: Vec<f32>,
+    // Contiguous, so the kernel reads plain slices the compiler can vectorize.
+    left: Vec<f32>,
+    right: Vec<f32>,
+    kernel: Kernel,
 }
 
 impl Resampler {
     fn new(src_rate: f64, dst_rate: f64) -> Self {
         Self {
             step: src_rate / dst_rate,
-            position: RESAMPLE_HALF as f64,
-            left: VecDeque::new(),
-            right: VecDeque::new(),
-            kernel: build_kernel(src_rate, dst_rate),
+            position: fir::HALF as f64,
+            left: Vec::new(),
+            right: Vec::new(),
+            kernel: Kernel::new(dst_rate / src_rate),
         }
     }
 
@@ -711,108 +710,38 @@ impl Resampler {
     fn reset(&mut self) {
         self.left.clear();
         self.right.clear();
-        self.position = RESAMPLE_HALF as f64;
+        self.position = fir::HALF as f64;
     }
 
     fn push(&mut self, input: &[u8], output: &mut Vec<u8>) {
         for frame in input.chunks_exact(8) {
             self.left
-                .push_back(f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]));
+                .push(f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]));
             self.right
-                .push_back(f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]));
+                .push(f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]));
         }
         loop {
-            let center = self.position.floor() as isize;
-            if center + RESAMPLE_HALF as isize >= self.left.len() as isize {
+            let center = self.position as usize;
+            let start = center + 1 - fir::HALF;
+            let (Some(left), Some(right)) = (
+                self.left[start.min(self.left.len())..].first_chunk(),
+                self.right[start.min(self.right.len())..].first_chunk(),
+            ) else {
                 break;
-            }
-            let fraction = self.position - self.position.floor();
-            let phase = (fraction * RESAMPLE_PHASES as f64).min(RESAMPLE_PHASES as f64);
-            let row = phase.floor() as usize;
-            let blend = (phase - row as f64) as f32;
-            let first = row * RESAMPLE_TAPS;
-            let second = first + RESAMPLE_TAPS;
-            let mut left = 0.0f64;
-            let mut right = 0.0f64;
-            for tap in 0..RESAMPLE_TAPS {
-                let start = self.kernel[first + tap];
-                let end = self.kernel[second + tap];
-                let weight = start + (end - start) * blend;
-                let sample = center - RESAMPLE_HALF as isize + 1 + tap as isize;
-                if sample < 0 || sample as usize >= self.left.len() {
-                    continue;
-                }
-                left += self.left[sample as usize] as f64 * weight as f64;
-                right += self.right[sample as usize] as f64 * weight as f64;
-            }
-            output.extend_from_slice(&(left as f32).to_le_bytes());
-            output.extend_from_slice(&(right as f32).to_le_bytes());
+            };
+            let [left, right] = self
+                .kernel
+                .sample(left, right, self.position - center as f64);
+            output.extend_from_slice(&left.to_le_bytes());
+            output.extend_from_slice(&right.to_le_bytes());
             self.position += self.step;
-            let drop = (self.position.floor() as usize)
-                .saturating_sub(RESAMPLE_HALF)
-                .min(self.left.len());
-            if drop > 0 {
-                self.left.drain(..drop);
-                self.right.drain(..drop);
-                self.position -= drop as f64;
-            }
         }
+        // Once per packet instead of once per sample.
+        let drop = (self.position as usize - fir::HALF).min(self.left.len());
+        self.left.drain(..drop);
+        self.right.drain(..drop);
+        self.position -= drop as f64;
     }
-}
-
-fn build_kernel(src_rate: f64, dst_rate: f64) -> Vec<f32> {
-    let cutoff = 0.5 * RESAMPLE_CUTOFF * (dst_rate / src_rate).min(1.0);
-    let half = RESAMPLE_HALF as f64;
-    let i0_beta = bessel_i0(KAISER_BETA);
-    let mut kernel = Vec::with_capacity((RESAMPLE_PHASES + 1) * RESAMPLE_TAPS);
-    let mut row = vec![0.0f64; RESAMPLE_TAPS];
-    for phase in 0..=RESAMPLE_PHASES {
-        let fraction = phase as f64 / RESAMPLE_PHASES as f64;
-        let mut sum = 0.0;
-        for (tap, slot) in row.iter_mut().enumerate() {
-            let distance = half - 1.0 - tap as f64 + fraction;
-            let normalized = distance / half;
-            let window = if normalized.abs() >= 1.0 {
-                0.0
-            } else {
-                bessel_i0(KAISER_BETA * (1.0 - normalized * normalized).max(0.0).sqrt()) / i0_beta
-            };
-            let angle = 2.0 * std::f64::consts::PI * cutoff * distance;
-            let sinc = if angle.abs() < 1e-9 {
-                1.0
-            } else {
-                angle.sin() / angle
-            };
-            let weight = 2.0 * cutoff * sinc * window;
-            *slot = weight;
-            sum += weight;
-        }
-        if sum.abs() > 1e-9 {
-            for weight in &row {
-                kernel.push((weight / sum) as f32);
-            }
-        } else {
-            kernel.extend(std::iter::repeat_n(0.0f32, RESAMPLE_TAPS));
-        }
-    }
-    kernel
-}
-
-fn bessel_i0(value: f64) -> f64 {
-    let mut sum = 1.0;
-    let mut term = 1.0;
-    let half = value / 2.0;
-    let mut index = 1.0;
-    while index < 64.0 {
-        let ratio = half / index;
-        term *= ratio * ratio;
-        sum += term;
-        if term < 1e-12 * sum {
-            break;
-        }
-        index += 1.0;
-    }
-    sum
 }
 
 fn decode_volume(raw: u64) -> Option<f32> {

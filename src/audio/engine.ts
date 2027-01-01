@@ -1,6 +1,5 @@
 import { EventEmitter } from "node:events";
 import {
-  DEFAULT_BUFFER_MS,
   DEFAULT_SAMPLE_RATE,
   DSP_BLOCK_FRAMES,
   MAX_AUTO_GAIN_DB,

@@ -6,7 +6,6 @@ export const CAPTURE_F32_FRAME_BYTES = CHANNELS * 4;
 export const OUTPUT_BYTES_PER_SAMPLE = 4;
 export const OUTPUT_FRAME_BYTES = CHANNELS * OUTPUT_BYTES_PER_SAMPLE;
 export const DSP_BLOCK_FRAMES = 256;
-export const OUTPUT_BLOCK_MS = 10;
 export const MAX_AUTO_GAIN_DB = 12;
 
 export type CaptureFormat = "f32" | "s16";

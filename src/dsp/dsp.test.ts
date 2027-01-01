@@ -182,6 +182,37 @@ describe("limiter", () => {
     }
   });
 
+  it("is bit-transparent below the ceiling", () => {
+    const limiter = new Limiter(SR);
+    const [left, right] = sine(997, 0.8);
+    const source = left.slice();
+    limiter.processBlock(left, right, 0, left.length);
+    const delay = limiter.lookaheadFrames;
+    expect(left.subarray(delay)).toEqual(source.subarray(0, source.length - delay));
+  });
+
+  it("turns loud bass down without distorting what plays over it", () => {
+    const limiter = new Limiter(SR);
+    const left = new Float32Array(SR * 2);
+    for (let index = 0; index < left.length; index += 1) {
+      left[index] =
+        1.2 * Math.sin((2 * Math.PI * 50 * index) / SR) +
+        0.1 * Math.sin((2 * Math.PI * 3_000 * index) / SR);
+    }
+    limiter.processBlock(left, left.slice(), 0, left.length);
+    // Gain ripple at the bass rate shows up as sidebands 100 Hz off the tone.
+    const tone = (frequency: number) => {
+      let re = 0;
+      let im = 0;
+      for (let index = SR; index < SR * 2; index += 1) {
+        re += left[index]! * Math.cos((2 * Math.PI * frequency * index) / SR);
+        im += left[index]! * Math.sin((2 * Math.PI * frequency * index) / SR);
+      }
+      return Math.hypot(re, im);
+    };
+    expect(20 * Math.log10(tone(3_100) / tone(3_000))).toBeLessThan(-90);
+  });
+
   it("does not overshoot on transients with lookahead", () => {
     const limiter = new Limiter(SR);
     const [left, right] = sine(1_000, 1.8);
@@ -357,6 +388,21 @@ describe("chain", () => {
       expect(finite).toBe(true);
       expect(maxPeak).toBeLessThanOrEqual(1.0001);
       expect(chain.latencyFrames).toBeGreaterThan(0);
+    }
+  });
+
+  it("keeps the top octave of a lossless source in the direct sound", () => {
+    for (const id of ["hip-hop", "nightclub", "festival"]) {
+      const params = { ...getPreset(id)!.params, reverbMix: 0 };
+      const level = (frequency: number) => {
+        const chain = new DspChain(SR, params, 256);
+        const [left, right] = sine(frequency, 0.02);
+        for (let start = 0; start + 256 <= SR; start += 256) {
+          chain.processBlock(left.subarray(start), right.subarray(start), 256);
+        }
+        return 20 * Math.log10(rms(left.slice(SR / 2, SR - 256), 0));
+      };
+      expect(level(16_000) - level(1_000)).toBeGreaterThan(-5);
     }
   });
 

@@ -1,4 +1,4 @@
-import { Biquad, highPass, lowPass, lowShelf, peaking, StereoBiquad } from "./biquad.js";
+import { Biquad, highPass, highShelf, lowPass, lowShelf, peaking, StereoBiquad } from "./biquad.js";
 import { Compressor } from "./compressor.js";
 import { Crossfeed } from "./crossfeed.js";
 import { EarlyReflections } from "./early-reflections.js";
@@ -26,8 +26,11 @@ const SEND_HIGH_PASS_HZ = 38;
 const SEND_LOW_PASS_HZ = 7_500;
 const SEND_BASS_HZ = 160;
 const SEND_BASS_DB = -3;
-/** Critically damped, so treble rolls off like air instead of like a wall. */
-const AIR_Q = 0.5;
+const SEND_Q = 0.5;
+// The PA stays bright and only the room is dark: the direct sound gets a shallow
+// shelf, never a low-pass, so the top octave of a lossless source survives.
+const AIR_OPEN_HZ = 20_000;
+const AIR_DB_PER_OCTAVE = 3.5;
 
 export class DspChain {
   private readonly sampleRate: number;
@@ -116,7 +119,6 @@ export class DspChain {
     this.highPassFilter.setCoefficients(highPass(sampleRate, 26));
     this.sideHighPass.setCoefficients(highPass(sampleRate, MONO_BASS_HZ));
     this.sendHighPass.setCoefficients(highPass(sampleRate, SEND_HIGH_PASS_HZ));
-    this.sendLowPass.setCoefficients(lowPass(sampleRate, SEND_LOW_PASS_HZ, AIR_Q));
     this.sendBassShelf.setCoefficients(lowShelf(sampleRate, SEND_BASS_HZ, SEND_BASS_DB));
 
     this.updateSmoothedValues(1);
@@ -347,7 +349,16 @@ export class DspChain {
     this.presencePeak.setCoefficients(
       peaking(this.sampleRate, this.smoothPresenceFrequency, this.smoothPresenceDb, 0.9),
     );
-    this.airDamping.setCoefficients(lowPass(this.sampleRate, airCutoff, AIR_Q));
+    this.airDamping.setCoefficients(
+      highShelf(
+        this.sampleRate,
+        airCutoff,
+        -AIR_DB_PER_OCTAVE * Math.max(0, Math.log2(AIR_OPEN_HZ / airCutoff)),
+      ),
+    );
+    this.sendLowPass.setCoefficients(
+      lowPass(this.sampleRate, Math.min(SEND_LOW_PASS_HZ, airCutoff * 0.75), SEND_Q),
+    );
     this.subHarmonics.setAmount(this.smoothSubHarmonics);
     this.crossfeed.setAmount(this.smoothDistance);
     this.saturation.setAmount(this.smoothSaturation);

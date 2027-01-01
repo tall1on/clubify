@@ -134,6 +134,8 @@ The tap captures Spotify's render stream at its native rate (often 44.1 kHz) and
 
 With the tap, Spotify's stream stays in float32 through the DSP; Clubify only resamples when the tap rate differs from the output rate (for example 44.1 kHz to 48 kHz).
 
+The club presets keep the detail of a lossless source: the direct sound is only tilted slightly in the treble while the room around it is dark, and the limiter turns peaks down without clipping them. Lower **air damping** darkens the sound if you prefer a more distant PA.
+
 </details>
 
 ## Known limitations

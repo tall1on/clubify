@@ -113,7 +113,7 @@ Spotify.exe -> Windows Process Loopback (include process tree)
    -> vendor/loopback-capture -> same DSP/output path
 ```
 
-The tap path removes the need for a virtual cable and suppresses the original locally. The engine follows the selected output device's preferred sample rate; the tap reader converts Spotify's render rate (typically 44.1 kHz) to that rate with a 16-tap windowed-sinc resampler. The drift queue corrects the remaining clock mismatch. The fallback path still requests the engine rate from WASAPI with `AUTOCONVERTPCM` and works best when the cable and output devices share a rate.
+The tap path removes the need for a virtual cable and suppresses the original locally. The engine follows the selected output device's preferred sample rate; the tap reader converts Spotify's render rate (typically 44.1 kHz) to that rate with a 64-tap windowed-sinc resampler. The drift queue corrects the remaining clock mismatch. The fallback path still requests the engine rate from WASAPI with `AUTOCONVERTPCM` and works best when the cable and output devices share a rate.
 
 Project layout:
 

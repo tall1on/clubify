@@ -659,10 +659,13 @@ export class AudioEngine extends EventEmitter {
       for (let index = 0; index < frames; index += 1) {
         inputPower += (left[index]! ** 2 + right[index]! ** 2) * 0.5;
       }
+      // Ramp inside the block: a gain step every 5 ms is audible as grit.
+      let gain = this.autoGain;
       this.updateAutoGain(Math.sqrt(inputPower / Math.max(1, frames)), frames);
-      const gain = this.autoGain;
-      if (gain !== 1) {
+      const step = (this.autoGain - gain) / Math.max(1, frames);
+      if (gain !== 1 || step !== 0) {
         for (let index = 0; index < frames; index += 1) {
+          gain += step;
           left[index] = left[index]! * gain;
           right[index] = right[index]! * gain;
         }

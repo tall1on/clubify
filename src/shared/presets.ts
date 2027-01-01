@@ -23,7 +23,7 @@ const base: DspParams = {
   reverbDamping: 0.45,
   reverbPredelayMs: 22,
   reverbDuck: 0.35,
-  outputGainDb: -1,
+  outputGainDb: -2.5,
 };
 
 export const PRESETS: Preset[] = [
@@ -54,7 +54,7 @@ export const PRESETS: Preset[] = [
       reverbDamping: 0.5,
       reverbPredelayMs: 18,
       reverbDuck: 0.5,
-      outputGainDb: -1,
+      outputGainDb: -3.5,
     },
   },
   {
@@ -83,7 +83,7 @@ export const PRESETS: Preset[] = [
       reverbDamping: 0.5,
       reverbPredelayMs: 24,
       reverbDuck: 0.45,
-      outputGainDb: -1,
+      outputGainDb: -2,
     },
   },
   {
@@ -119,7 +119,7 @@ export const PRESETS: Preset[] = [
       reverbDamping: 0.55,
       reverbPredelayMs: 28,
       reverbDuck: 0.35,
-      outputGainDb: -1,
+      outputGainDb: -2.5,
     },
   },
   {
@@ -148,7 +148,7 @@ export const PRESETS: Preset[] = [
       reverbDamping: 0.35,
       reverbPredelayMs: 15,
       reverbDuck: 0.5,
-      outputGainDb: 0,
+      outputGainDb: -2,
     },
   },
   {

@@ -1,6 +1,7 @@
 import { Biquad, lowPass } from "./biquad.js";
 
-const CROSSOVER_HZ = 140;
+/** Low enough to keep voices out of the shaper, where they would intermodulate. */
+const CROSSOVER_HZ = 100;
 const DRIVE_RANGE = 4;
 const MAKEUP_RANGE = 0.5;
 const SMALL_DELTA = 1e-5;

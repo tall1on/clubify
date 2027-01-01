@@ -72,6 +72,7 @@ const RESAMPLE_HALF: usize = RESAMPLE_TAPS / 2;
 const RESAMPLE_PHASES: usize = 512;
 const RESAMPLE_CUTOFF: f64 = 0.95;
 const KAISER_BETA: f64 = 8.6;
+const VOLUME_VALID: u64 = 1 << 32;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TapFormat {
@@ -98,7 +99,9 @@ struct Header {
     seq: AtomicU64,
     qpc: AtomicU64,
     dropped_bytes: AtomicU64,
-    _reserved: [u64; 5],
+    /// `VOLUME_VALID | f32 bits`; zero while unknown or from an older DLL.
+    source_volume: AtomicU64,
+    _reserved: [u64; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,6 +233,15 @@ impl Shared {
         self.header().dropped_bytes.load(Ordering::Relaxed)
     }
 
+    /// The gain Windows would have applied to Spotify's stream (its volume
+    /// slider and the Windows mixer), which the tapped samples do not include.
+    fn source_volume(&self) -> Option<f32> {
+        if self.version < VERSION_V2 {
+            return None;
+        }
+        decode_volume(self.header().source_volume.load(Ordering::Acquire))
+    }
+
     fn begin(&self) -> Result<(), String> {
         self.heartbeat();
         let write = self.write_position();
@@ -354,6 +366,7 @@ fn read_loop(
     let mut dropped_seen = 0u64;
     while sink.active() && matches!(stop.try_recv(), Err(TryRecvError::Empty)) {
         shared.heartbeat();
+        sink.set_source_volume(shared.source_volume());
 
         let dropped = shared.dropped_bytes();
         if dropped > dropped_seen {
@@ -802,6 +815,11 @@ fn bessel_i0(value: f64) -> f64 {
     sum
 }
 
+fn decode_volume(raw: u64) -> Option<f32> {
+    let gain = f32::from_bits(raw as u32);
+    (raw & VOLUME_VALID != 0 && gain.is_finite()).then(|| gain.clamp(0.0, 1.0))
+}
+
 fn ring(shared: &Shared, offset: usize) -> *const u8 {
     // SAFETY: offset is within the ring capacity.
     unsafe { shared.ring().add(offset) }
@@ -1192,6 +1210,22 @@ mod tests {
         let rate = probe.decide().unwrap();
         assert_eq!(rate, 44_100.0);
         assert_eq!(probe.take().len(), 1);
+    }
+
+    #[test]
+    fn volume_is_unknown_until_the_dll_publishes_it() {
+        assert_eq!(decode_volume(0), None);
+        assert_eq!(decode_volume(VOLUME_VALID), Some(0.0));
+        let quarter = VOLUME_VALID | u64::from(0.25f32.to_bits());
+        assert_eq!(decode_volume(quarter), Some(0.25));
+        let invalid = VOLUME_VALID | u64::from(f32::NAN.to_bits());
+        assert_eq!(decode_volume(invalid), None);
+    }
+
+    #[test]
+    fn header_layout_matches_the_documented_abi() {
+        assert_eq!(size_of::<Header>(), HEADER_SIZE_V2);
+        assert_eq!(std::mem::offset_of!(Header, source_volume), 88);
     }
 
     #[test]

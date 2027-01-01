@@ -153,3 +153,53 @@ describe("pause tail", () => {
     expect(engine.tailExhausted).toBe(false);
   });
 });
+
+describe("Spotify volume", () => {
+  type VolumeInternals = {
+    capture: { sourceVolume: () => number | null };
+    output: { setVolume: (gain: number) => void };
+    autoGain: number;
+    updateAutoGain(inputRms: number, frames: number): void;
+    pumpOutput(): void;
+    onCaptureChunk(pcm: Buffer): void;
+  };
+
+  function volumeEngine() {
+    const engine = new AudioEngine(defaultConfig()) as unknown as VolumeInternals;
+    const applied: number[] = [];
+    let reported: number | null = null;
+    engine.capture.sourceVolume = () => reported;
+    engine.output.setVolume = (gain) => applied.push(gain);
+    return { engine, applied, report: (value: number | null) => (reported = value) };
+  }
+
+  it("follows the slider on the output, once per change", () => {
+    const { engine, applied, report } = volumeEngine();
+    report(0.25);
+    engine.pumpOutput();
+    engine.pumpOutput();
+    report(0);
+    engine.pumpOutput();
+    expect(applied).toEqual([0.25, 0]);
+  });
+
+  it("holds the gain while a capture restarts, then resets for loopback", () => {
+    const { engine, applied, report } = volumeEngine();
+    report(0.25);
+    engine.pumpOutput();
+    report(null);
+    engine.pumpOutput();
+    expect(applied).toEqual([0.25]);
+    engine.onCaptureChunk(Buffer.alloc(DSP_BLOCK_FRAMES * 8));
+    expect(applied).toEqual([0.25, 1]);
+  });
+
+  it("does not let auto level lift a short breakdown", () => {
+    const { engine } = volumeEngine();
+    const second = 48_000 / DSP_BLOCK_FRAMES;
+    for (let block = 0; block < second * 2; block += 1) {
+      engine.updateAutoGain(0.03, DSP_BLOCK_FRAMES);
+    }
+    expect(20 * Math.log10(engine.autoGain)).toBeLessThan(4);
+  });
+});

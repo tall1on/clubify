@@ -116,6 +116,12 @@ impl AudioOutput {
         Ok(result)
     }
 
+    fn set_volume(&self, gain: f32) {
+        if let Some(session) = &self.session {
+            session.set_volume(gain);
+        }
+    }
+
     fn reset_stats(&self) {
         if let Some(session) = &self.session {
             session.reset_stats();
@@ -477,6 +483,18 @@ fn capture_stats(ctx: CallContext) -> Result<JsObject> {
     ctx.env.unwrap::<Capture>(&this)?.stats(*ctx.env)
 }
 
+#[js_function(1)]
+fn source_volume(ctx: CallContext) -> Result<Option<f64>> {
+    let this: JsObject = ctx.this()?;
+    Ok(ctx
+        .env
+        .unwrap::<Capture>(&this)?
+        .session
+        .as_ref()
+        .and_then(|session| session.source_volume())
+        .map(f64::from))
+}
+
 #[cfg(target_os = "windows")]
 #[js_function(0)]
 fn output_constructor(ctx: CallContext) -> Result<JsUndefined> {
@@ -545,6 +563,20 @@ fn output_reset_stats(ctx: CallContext) -> Result<JsUndefined> {
 
 #[cfg(target_os = "windows")]
 #[js_function(1)]
+fn output_set_volume(ctx: CallContext) -> Result<JsUndefined> {
+    if ctx.get::<JsUnknown>(0)?.get_type()? != ValueType::Number {
+        return invalid_type(ctx.env, "volume must be a number");
+    }
+    let gain = ctx.get::<JsNumber>(0)?.get_double()?;
+    let this: JsObject = ctx.this()?;
+    ctx.env
+        .unwrap::<AudioOutput>(&this)?
+        .set_volume(gain as f32);
+    ctx.env.get_undefined()
+}
+
+#[cfg(target_os = "windows")]
+#[js_function(1)]
 fn output_stop(ctx: CallContext) -> Result<JsUndefined> {
     let this: JsObject = ctx.this()?;
     ctx.env.unwrap::<AudioOutput>(&this)?.stop();
@@ -578,6 +610,7 @@ fn init(mut exports: JsObject, env: Env) -> Result<()> {
         Property::new("startSystemAudio")?.with_method(start_system_audio),
         Property::new("stop")?.with_method(stop),
         Property::new("stats")?.with_method(capture_stats),
+        Property::new("sourceVolume")?.with_method(source_volume),
         Property::new("lastError")?.with_getter(last_error),
     ];
     #[cfg(target_os = "windows")]
@@ -606,6 +639,7 @@ fn init(mut exports: JsObject, env: Env) -> Result<()> {
             Property::new("push")?.with_method(output_push),
             Property::new("stats")?.with_method(output_stats),
             Property::new("resetStats")?.with_method(output_reset_stats),
+            Property::new("setVolume")?.with_method(output_set_volume),
             Property::new("stop")?.with_method(output_stop),
             Property::new("isOpen")?.with_getter(output_is_open),
         ];

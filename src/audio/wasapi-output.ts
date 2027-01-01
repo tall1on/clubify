@@ -29,6 +29,7 @@ interface NativeAudioOutput {
   push(buffer: Buffer): number;
   stats(): NativeOutputStats;
   resetStats(): void;
+  setVolume?(gain: number): void;
   stop(): void;
   readonly isOpen: boolean;
 }
@@ -129,6 +130,15 @@ export class WasapiOutput {
       return this.output.stats();
     } catch {
       return null;
+    }
+  }
+
+  /** Glides the final 0..1 gain behind the ring, so it is heard immediately. */
+  setVolume(gain: number): void {
+    try {
+      this.output?.setVolume?.(gain);
+    } catch {
+      // ignore a session that is already gone
     }
   }
 

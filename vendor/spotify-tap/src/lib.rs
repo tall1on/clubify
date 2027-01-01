@@ -13,6 +13,12 @@
 //! it from poll timing. It also signals a named event on every write so the
 //! reader does not have to poll, and counts bytes dropped because the ring was
 //! full.
+//!
+//! Spotify's volume slider never touches the samples: it sets the WASAPI stream
+//! volume, which Windows applies after `ReleaseBuffer`, and no other process can
+//! read it. The DLL therefore also hooks `IAudioClient::GetCurrentPadding`,
+//! which Spotify calls once per render period, asks that stream for its volume
+//! and publishes the result so the consumer can apply it to its own output.
 
 use std::{
     collections::HashMap,
@@ -36,8 +42,9 @@ use windows::{
         },
         Media::{
             Audio::{
-                eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
-                MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+                eConsole, eRender, IAudioClient, IAudioClient3, IAudioRenderClient,
+                IAudioStreamVolume, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
+                AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
             },
             Multimedia::WAVE_FORMAT_IEEE_FLOAT,
         },
@@ -64,9 +71,17 @@ const HEARTBEAT_TIMEOUT_MS: u64 = 1_500;
 /// StartTap result when another (older) tap generation owns this process.
 /// Consumers should fall back to the owner's version 1 mapping.
 const ERR_OTHER_OWNER: i32 = 20;
+/// `IAudioClient::GetCurrentPadding` in the COM vtable.
+const PADDING_SLOT: usize = 6;
+/// `IAudioClient` and `IAudioClient3` may be served by different vtables.
+const MAX_CLIENT_VTABLES: usize = 2;
+const VOLUME_INTERVAL_MS: u64 = 10;
+/// Set in `Header::source_volume` once the low 32 bits hold a real f32.
+const VOLUME_VALID: u64 = 1 << 32;
 
 type GetBufferFn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut u8) -> HRESULT;
 type ReleaseBufferFn = unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT;
+type GetCurrentPaddingFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT;
 
 /// `reserved2` keeps the header at a stable 128 bytes for future fields.
 #[repr(C)]
@@ -89,7 +104,10 @@ struct Header {
     qpc: AtomicU64,
     /// Bytes discarded because the ring was full.
     dropped_bytes: AtomicU64,
-    reserved2: [u64; 5],
+    /// Linear gain Windows applies to Spotify's stream after the tap point:
+    /// `VOLUME_VALID | f32::to_bits(gain)`, or zero while unknown.
+    source_volume: AtomicU64,
+    reserved2: [u64; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -108,6 +126,12 @@ static FRAME_BYTES: AtomicU32 = AtomicU32::new(0);
 static STARTED: AtomicBool = AtomicBool::new(false);
 static HOOK_MUTEX: AtomicUsize = AtomicUsize::new(0);
 static VTABLE: AtomicUsize = AtomicUsize::new(0);
+static CLIENT_VTABLES: [AtomicUsize; MAX_CLIENT_VTABLES] =
+    [const { AtomicUsize::new(0) }; MAX_CLIENT_VTABLES];
+/// Kept after a restore so a call already inside the hook can still finish.
+static ORIG_PADDING: [AtomicUsize; MAX_CLIENT_VTABLES] =
+    [const { AtomicUsize::new(0) }; MAX_CLIENT_VTABLES];
+static VOLUME_READ_MS: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static WAKE: AtomicUsize = AtomicUsize::new(0);
@@ -263,6 +287,129 @@ unsafe extern "system" fn release_buffer_hook(
     }
     let original: ReleaseBufferFn = std::mem::transmute(original);
     original(this, frames, flags)
+}
+
+unsafe extern "system" fn get_current_padding_hook(
+    this: *mut c_void,
+    padding: *mut u32,
+) -> HRESULT {
+    let vtable = *(this as *const usize);
+    let original = (0..MAX_CLIENT_VTABLES)
+        .find(|index| CLIENT_VTABLES[*index].load(Ordering::Acquire) == vtable)
+        .map(|index| ORIG_PADDING[index].load(Ordering::Acquire))
+        .unwrap_or(0);
+    if original == 0 {
+        return HRESULT(0x8000_4005_u32 as i32);
+    }
+    let original: GetCurrentPaddingFn = std::mem::transmute(original);
+    let result = original(this, padding);
+    if result.is_ok() && ACTIVE.load(Ordering::Acquire) && reader_active() {
+        publish_volume(this);
+    }
+    result
+}
+
+/// Reads the gain Windows applies to this stream and stores it in the header.
+/// The service objects are released again right away: holding them would keep
+/// the stream alive after Spotify closes it.
+unsafe fn publish_volume(client: *mut c_void) {
+    let now = now_ms();
+    if now.saturating_sub(VOLUME_READ_MS.load(Ordering::Relaxed)) < VOLUME_INTERVAL_MS {
+        return;
+    }
+    VOLUME_READ_MS.store(now, Ordering::Relaxed);
+    let Some(client) = IAudioClient::from_raw_borrowed(&client) else {
+        return;
+    };
+    let Ok(stream) = client.GetService::<IAudioStreamVolume>() else {
+        return;
+    };
+    let mut channels = [0.0f32; 8];
+    let count = stream.GetChannelCount().unwrap_or(0) as usize;
+    if count == 0 || count > channels.len() || stream.GetAllVolumes(&mut channels[..count]).is_err()
+    {
+        return;
+    }
+    let stream_gain = channels[..count].iter().copied().fold(0.0f32, f32::max);
+    // The session volume is the app's slider in the Windows volume mixer.
+    let session_gain = match client.GetService::<ISimpleAudioVolume>() {
+        Ok(session) if session.GetMute().is_ok_and(|mute| mute.as_bool()) => 0.0,
+        Ok(session) => session.GetMasterVolume().unwrap_or(1.0),
+        Err(_) => 1.0,
+    };
+    let gain = stream_gain * session_gain;
+    let header = header();
+    if header.is_null() || !gain.is_finite() {
+        return;
+    }
+    let value = VOLUME_VALID | u64::from(gain.clamp(0.0, 1.0).to_bits());
+    if (*header).source_volume.swap(value, Ordering::AcqRel) & VOLUME_VALID == 0 {
+        log(&format!(
+            "source volume stream={stream_gain} session={session_gain}"
+        ));
+    }
+}
+
+/// Hooks `GetCurrentPadding` for volume tracking. Failure is not fatal: audio
+/// capture still works and the consumer treats the volume as unknown.
+unsafe fn patch_client(client: &IAudioClient) {
+    let mut vtables = vec![*(client.as_raw() as *const usize)];
+    if let Ok(client3) = client.cast::<IAudioClient3>() {
+        let vtable = *(client3.as_raw() as *const usize);
+        if !vtables.contains(&vtable) {
+            vtables.push(vtable);
+        }
+    }
+    for (index, vtable) in vtables.into_iter().enumerate() {
+        let slot = (vtable as *mut usize).add(PADDING_SLOT);
+        if *slot == get_current_padding_hook as *const () as usize {
+            // An earlier restore failed; the saved original is still right.
+            continue;
+        }
+        ORIG_PADDING[index].store(*slot, Ordering::SeqCst);
+        CLIENT_VTABLES[index].store(vtable, Ordering::SeqCst);
+        if write_slot(slot, get_current_padding_hook as *const () as usize) {
+            log(&format!("patched client vtable={vtable:x}"));
+        } else {
+            CLIENT_VTABLES[index].store(0, Ordering::SeqCst);
+            log("VirtualProtect failed; Spotify volume is not tracked");
+        }
+    }
+}
+
+unsafe fn restore_clients() {
+    for index in 0..MAX_CLIENT_VTABLES {
+        let vtable = CLIENT_VTABLES[index].load(Ordering::SeqCst);
+        if vtable != 0 {
+            let slot = (vtable as *mut usize).add(PADDING_SLOT);
+            if *slot == get_current_padding_hook as *const () as usize {
+                write_slot(slot, ORIG_PADDING[index].load(Ordering::SeqCst));
+            }
+        }
+    }
+}
+
+unsafe fn write_slot(slot: *mut usize, value: usize) -> bool {
+    let mut old_protect = PAGE_PROTECTION_FLAGS(0);
+    if VirtualProtect(
+        slot as *const c_void,
+        size_of::<usize>(),
+        PAGE_EXECUTE_READWRITE,
+        &mut old_protect,
+    )
+    .is_err()
+    {
+        return false;
+    }
+    ptr::write_volatile(slot, value);
+    let mut ignored = PAGE_PROTECTION_FLAGS(0);
+    let _ = VirtualProtect(
+        slot as *const c_void,
+        size_of::<usize>(),
+        old_protect,
+        &mut ignored,
+    );
+    true
 }
 
 fn claim_wake_event(pid: u32) -> HANDLE {
@@ -459,6 +606,7 @@ fn setup() -> Result<(), i32> {
         ptr::write(vtable.add(4), release_buffer_hook as *const () as usize);
     }
     VTABLE.store(vtable as usize, Ordering::SeqCst);
+    unsafe { patch_client(&client) };
 
     unsafe {
         (*header).sample_rate = SAMPLE_RATE.load(Ordering::SeqCst);
@@ -551,6 +699,7 @@ fn restore_hook() {
     ACTIVE.store(false, Ordering::SeqCst);
     let vtable = VTABLE.swap(0, Ordering::SeqCst);
     if vtable != 0 {
+        unsafe { restore_clients() };
         let get_buffer = ORIG_GET_BUFFER.load(Ordering::SeqCst);
         let release_buffer = ORIG_RELEASE_BUFFER.load(Ordering::SeqCst);
         let mut old_protect = PAGE_PROTECTION_FLAGS(0);

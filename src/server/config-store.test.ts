@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { clampParams, defaultEffects } from "../shared/presets.js";
+import { clampParams, defaultEffects, getPreset } from "../shared/presets.js";
 import type { Preset } from "../shared/types.js";
 import {
   customPresetsPath,
@@ -61,6 +61,33 @@ describe("custom presets", () => {
     expect(config.presetId).toBe("custom-room");
     expect(config.effects.bassDb).toBe(9);
     expect(config.effects.reverbMix).toBe(0.2);
+  });
+
+  it("uses the current tuning of a built-in preset but keeps bypass", () => {
+    writeFileSync(
+      join(directory, "config.json"),
+      JSON.stringify({
+        presetId: "warehouse",
+        effects: { bassDb: -3, effectsEnabled: false },
+      }),
+      "utf8",
+    );
+    expect(loadConfig().effects).toEqual({
+      ...getPreset("warehouse")!.params,
+      effectsEnabled: false,
+    });
+  });
+
+  it("leaves a hand-tuned config alone", () => {
+    writeFileSync(
+      join(directory, "config.json"),
+      JSON.stringify({ presetId: "custom", effects: { bassDb: 7, reverbMix: 0.11 } }),
+      "utf8",
+    );
+    const { effects } = loadConfig();
+    expect(effects.bassDb).toBe(7);
+    expect(effects.reverbMix).toBe(0.11);
+    expect(effects.subHarmonics).toBe(0);
   });
 
   it("ignores malformed preset files", () => {

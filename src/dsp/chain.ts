@@ -1,9 +1,11 @@
-import { highPass, lowPass, lowShelf, peaking, StereoBiquad } from "./biquad.js";
+import { Biquad, highPass, lowPass, lowShelf, peaking, StereoBiquad } from "./biquad.js";
 import { Compressor } from "./compressor.js";
+import { Crossfeed } from "./crossfeed.js";
 import { EarlyReflections } from "./early-reflections.js";
 import { Limiter } from "./limiter.js";
 import { Reverb } from "./reverb.js";
 import { Saturation } from "./saturation.js";
+import { SubHarmonics } from "./sub-harmonics.js";
 import type { DspParams } from "../shared/types.js";
 
 const SMOOTHING = 0.18;
@@ -13,7 +15,19 @@ const DUCK_LOWPASS_HZ = 150;
 const DUCK_ATTACK_SECONDS = 0.004;
 const DUCK_RELEASE_SECONDS = 0.12;
 const DUCK_DEPTH = 0.6;
-const WET_GAIN = 1.75;
+// Reflections and reverb both return unit energy, so these are real
+// reflected-to-direct ratios.
+const EARLY_GAIN = 1.5;
+const LATE_GAIN = 1.1;
+/** Subs are summed to mono below this, as on any club system. */
+const MONO_BASS_HZ = 110;
+/** The room gets the bass too; without it the low end never leaves the speaker. */
+const SEND_HIGH_PASS_HZ = 38;
+const SEND_LOW_PASS_HZ = 7_500;
+const SEND_BASS_HZ = 160;
+const SEND_BASS_DB = -3;
+/** Critically damped, so treble rolls off like air instead of like a wall. */
+const AIR_Q = 0.5;
 
 export class DspChain {
   private readonly sampleRate: number;
@@ -23,9 +37,12 @@ export class DspChain {
   private readonly lowMidPeak = new StereoBiquad();
   private readonly presencePeak = new StereoBiquad();
   private readonly airDamping = new StereoBiquad();
-  private readonly airDamping2 = new StereoBiquad();
+  private readonly sideHighPass = new Biquad();
   private readonly sendHighPass = new StereoBiquad();
   private readonly sendLowPass = new StereoBiquad();
+  private readonly sendBassShelf = new StereoBiquad();
+  private readonly subHarmonics: SubHarmonics;
+  private readonly crossfeed: Crossfeed;
   private readonly saturation: Saturation;
   private readonly compressor: Compressor;
   private readonly earlyReflections: EarlyReflections;
@@ -53,6 +70,7 @@ export class DspChain {
   private smoothInputGain = 1;
   private smoothBassDb = 0;
   private smoothBassFrequency = 90;
+  private smoothSubHarmonics = 0;
   private smoothLowMidCutDb = 0;
   private smoothLowMidFrequency = 350;
   private smoothPresenceDb = 0;
@@ -75,6 +93,8 @@ export class DspChain {
     this.params = initialParams;
     this.compressor = new Compressor(sampleRate);
     this.saturation = new Saturation(sampleRate);
+    this.subHarmonics = new SubHarmonics(sampleRate);
+    this.crossfeed = new Crossfeed(sampleRate);
     this.earlyReflections = new EarlyReflections(sampleRate);
     this.reverb = new Reverb(sampleRate);
     this.limiter = new Limiter(sampleRate);
@@ -93,9 +113,11 @@ export class DspChain {
     this.duckAttackCoefficient = 1 - Math.exp(-1 / (DUCK_ATTACK_SECONDS * sampleRate));
     this.duckReleaseCoefficient = 1 - Math.exp(-1 / (DUCK_RELEASE_SECONDS * sampleRate));
 
-    this.highPassFilter.setCoefficients(highPass(sampleRate, 30));
-    this.sendHighPass.setCoefficients(highPass(sampleRate, 250));
-    this.sendLowPass.setCoefficients(lowPass(sampleRate, 5_000, Math.SQRT1_2));
+    this.highPassFilter.setCoefficients(highPass(sampleRate, 26));
+    this.sideHighPass.setCoefficients(highPass(sampleRate, MONO_BASS_HZ));
+    this.sendHighPass.setCoefficients(highPass(sampleRate, SEND_HIGH_PASS_HZ));
+    this.sendLowPass.setCoefficients(lowPass(sampleRate, SEND_LOW_PASS_HZ, AIR_Q));
+    this.sendBassShelf.setCoefficients(lowShelf(sampleRate, SEND_BASS_HZ, SEND_BASS_DB));
 
     this.updateSmoothedValues(1);
     this.applyBlockParameters();
@@ -116,9 +138,12 @@ export class DspChain {
     this.lowMidPeak.reset();
     this.presencePeak.reset();
     this.airDamping.reset();
-    this.airDamping2.reset();
+    this.sideHighPass.reset();
     this.sendHighPass.reset();
     this.sendLowPass.reset();
+    this.sendBassShelf.reset();
+    this.subHarmonics.reset();
+    this.crossfeed.reset();
     this.saturation.reset();
     this.compressor.reset();
     this.earlyReflections.reset();
@@ -154,12 +179,12 @@ export class DspChain {
     }
 
     this.highPassFilter.processBlock(left, right, 0, frames);
+    this.subHarmonics.processBlock(left, right, 0, frames);
     this.bassShelf.processBlock(left, right, 0, frames);
     this.bassPeak.processBlock(left, right, 0, frames);
     this.lowMidPeak.processBlock(left, right, 0, frames);
     this.presencePeak.processBlock(left, right, 0, frames);
     this.airDamping.processBlock(left, right, 0, frames);
-    this.airDamping2.processBlock(left, right, 0, frames);
     this.saturation.processBlock(left, right, 0, frames);
     this.compressor.processBlock(left, right, 0, frames);
 
@@ -169,13 +194,14 @@ export class DspChain {
     }
     this.sendHighPass.processBlock(this.sendLeft, this.sendRight, 0, frames);
     this.sendLowPass.processBlock(this.sendLeft, this.sendRight, 0, frames);
+    this.sendBassShelf.processBlock(this.sendLeft, this.sendRight, 0, frames);
 
     const width = this.smoothWidth;
     for (let index = 0; index < frames; index += 1) {
       const leftSample = left[index]!;
       const rightSample = right[index]!;
       const mid = (leftSample + rightSample) * 0.5;
-      const side = (leftSample - rightSample) * 0.5 * width;
+      const side = this.sideHighPass.process((leftSample - rightSample) * 0.5) * width;
       left[index] = mid + side;
       right[index] = mid - side;
       this.earlyLeft[index] = 0;
@@ -186,11 +212,12 @@ export class DspChain {
 
     const distance = this.smoothDistance;
     const directGain = 1 - 0.3 * distance;
-    const earlyLevel = this.smoothEarlyReflections * (0.5 + distance);
-    const lateLevel = 0.6 + 0.6 * distance;
-    const wetMix = Math.min(1.5, this.smoothReverbMix * WET_GAIN);
+    const earlyLevel = this.smoothEarlyReflections * EARLY_GAIN * (0.7 + 0.6 * distance);
+    const lateLevel = LATE_GAIN * (0.7 + 0.6 * distance);
+    const wetMix = this.smoothReverbMix;
+    this.crossfeed.processBlock(left, right, 0, frames);
 
-    if (wetMix > 0.0005 && (earlyLevel > 0.0005 || lateLevel > 0.0005)) {
+    if (wetMix > 0.0005) {
       this.earlyReflections.process(
         this.sendLeft,
         this.sendRight,
@@ -199,16 +226,14 @@ export class DspChain {
         0,
         frames,
       );
-      if (lateLevel > 0.0005) {
-        this.reverb.process(
-          this.earlyLeft,
-          this.earlyRight,
-          this.lateLeft,
-          this.lateRight,
-          0,
-          frames,
-        );
-      }
+      this.reverb.process(
+        this.sendLeft,
+        this.sendRight,
+        this.lateLeft,
+        this.lateRight,
+        0,
+        frames,
+      );
     }
 
     const duckEnabled = this.smoothReverbDuck > 0.0005;
@@ -262,6 +287,7 @@ export class DspChain {
       params.bassFrequency,
       coefficient,
     );
+    this.smoothSubHarmonics = smooth(this.smoothSubHarmonics, params.subHarmonics, coefficient);
     this.smoothLowMidCutDb = smooth(this.smoothLowMidCutDb, params.lowMidCutDb, coefficient);
     this.smoothLowMidFrequency = smooth(
       this.smoothLowMidFrequency,
@@ -303,7 +329,7 @@ export class DspChain {
   private applyBlockParameters(): void {
     const airCutoff = Math.min(
       this.sampleRate * 0.45,
-      Math.max(3_000, this.smoothAirDampingHz * (1 - 0.45 * this.smoothDistance)),
+      Math.max(3_000, this.smoothAirDampingHz * (1 - 0.3 * this.smoothDistance)),
     );
     this.bassShelf.setCoefficients(
       lowShelf(
@@ -321,8 +347,9 @@ export class DspChain {
     this.presencePeak.setCoefficients(
       peaking(this.sampleRate, this.smoothPresenceFrequency, this.smoothPresenceDb, 0.9),
     );
-    this.airDamping.setCoefficients(lowPass(this.sampleRate, airCutoff, Math.SQRT1_2));
-    this.airDamping2.setCoefficients(lowPass(this.sampleRate, airCutoff, Math.SQRT1_2));
+    this.airDamping.setCoefficients(lowPass(this.sampleRate, airCutoff, AIR_Q));
+    this.subHarmonics.setAmount(this.smoothSubHarmonics);
+    this.crossfeed.setAmount(this.smoothDistance);
     this.saturation.setAmount(this.smoothSaturation);
     this.compressor.configure({
       amount: this.params.compression,

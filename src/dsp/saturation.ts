@@ -1,121 +1,79 @@
-import { Biquad, highPass, lowPass } from "./biquad.js";
+import { Biquad, lowPass } from "./biquad.js";
 
-const CROSSOVER_HZ = 130;
+const CROSSOVER_HZ = 140;
 const DRIVE_RANGE = 4;
 const MAKEUP_RANGE = 0.5;
 const SMALL_DELTA = 1e-5;
 
+/**
+ * Drives only the low band, like an amp working hard on the subs. The stage
+ * adds the difference between the driven and the clean low band to the
+ * untouched input. Recombining split bands and blending that with the dry
+ * signal would cancel around the crossover, right where a kick has its punch.
+ */
 export class Saturation {
-  private amount = 0;
   private drive = 1;
   private makeup = 1;
+  private wet = 0;
   private readonly lowLeft = new Biquad();
   private readonly lowRight = new Biquad();
-  private readonly lowLeft2 = new Biquad();
-  private readonly lowRight2 = new Biquad();
-  private readonly highLeft = new Biquad();
-  private readonly highRight = new Biquad();
-  private readonly highLeft2 = new Biquad();
-  private readonly highRight2 = new Biquad();
-  private previousDrivenLeft = 0;
-  private previousDrivenRight = 0;
-  private previousLogCoshLeft = 0;
-  private previousLogCoshRight = 0;
+  private readonly shaperLeft = new Shaper();
+  private readonly shaperRight = new Shaper();
 
   constructor(sampleRate = 48_000) {
     const low = lowPass(sampleRate, CROSSOVER_HZ, Math.SQRT1_2);
-    const high = highPass(sampleRate, CROSSOVER_HZ, Math.SQRT1_2);
     this.lowLeft.setCoefficients(low);
     this.lowRight.setCoefficients(low);
-    this.lowLeft2.setCoefficients(low);
-    this.lowRight2.setCoefficients(low);
-    this.highLeft.setCoefficients(high);
-    this.highRight.setCoefficients(high);
-    this.highLeft2.setCoefficients(high);
-    this.highRight2.setCoefficients(high);
   }
 
   setAmount(amount: number): void {
-    this.amount = Math.min(1, Math.max(0, amount));
-    this.drive = 1 + this.amount * DRIVE_RANGE;
-    this.makeup = 1 + this.amount * MAKEUP_RANGE;
+    const clamped = Math.min(1, Math.max(0, amount));
+    this.drive = 1 + clamped * DRIVE_RANGE;
+    this.makeup = 1 + clamped * MAKEUP_RANGE;
+    this.wet = clamped;
   }
 
   reset(): void {
     this.lowLeft.reset();
     this.lowRight.reset();
-    this.lowLeft2.reset();
-    this.lowRight2.reset();
-    this.highLeft.reset();
-    this.highRight.reset();
-    this.highLeft2.reset();
-    this.highRight2.reset();
-    this.previousDrivenLeft = 0;
-    this.previousDrivenRight = 0;
-    this.previousLogCoshLeft = 0;
-    this.previousLogCoshRight = 0;
+    this.shaperLeft.reset();
+    this.shaperRight.reset();
   }
 
-  processBlock(
-    left: Float32Array,
-    right: Float32Array,
-    offset: number,
-    length: number,
-  ): void {
-    if (length <= 0) return;
-    const inverseDrive = 1 / this.drive;
-    const wet = this.amount * 0.85;
-    const dry = 1 - wet;
+  processBlock(left: Float32Array, right: Float32Array, offset: number, length: number): void {
+    const { drive, wet } = this;
+    const gain = this.makeup / drive;
     for (let index = offset; index < offset + length; index += 1) {
-      const leftSample = left[index]!;
-      const rightSample = right[index]!;
-      const lowLeft = this.lowLeft2.process(this.lowLeft.process(leftSample));
-      const lowRight = this.lowRight2.process(this.lowRight.process(rightSample));
-      const highLeft = this.highLeft2.process(this.highLeft.process(leftSample));
-      const highRight = this.highRight2.process(this.highRight.process(rightSample));
-
-      const drivenLeft = lowLeft * this.drive;
-      const drivenRight = lowRight * this.drive;
-      const logCoshLeft = logCosh(drivenLeft);
-      const logCoshRight = logCosh(drivenRight);
-      const shapedLeft = antiderivativeTanh(
-        drivenLeft,
-        this.previousDrivenLeft,
-        logCoshLeft,
-        this.previousLogCoshLeft,
-      );
-      const shapedRight = antiderivativeTanh(
-        drivenRight,
-        this.previousDrivenRight,
-        logCoshRight,
-        this.previousLogCoshRight,
-      );
-      this.previousDrivenLeft = drivenLeft;
-      this.previousDrivenRight = drivenRight;
-      this.previousLogCoshLeft = logCoshLeft;
-      this.previousLogCoshRight = logCoshRight;
-
-      const saturatedLeft = shapedLeft * inverseDrive * this.makeup;
-      const saturatedRight = shapedRight * inverseDrive * this.makeup;
-      const filteredLeft = highLeft + lowLeft * dry + saturatedLeft * wet;
-      const filteredRight = highRight + lowRight * dry + saturatedRight * wet;
-      left[index] = leftSample + (filteredLeft - leftSample) * this.amount;
-      right[index] = rightSample + (filteredRight - rightSample) * this.amount;
+      const lowLeft = this.lowLeft.process(left[index]!);
+      const lowRight = this.lowRight.process(right[index]!);
+      left[index] = left[index]! + (this.shaperLeft.process(lowLeft * drive) * gain - lowLeft) * wet;
+      right[index] =
+        right[index]! + (this.shaperRight.process(lowRight * drive) * gain - lowRight) * wet;
     }
   }
 }
 
-function antiderivativeTanh(
-  current: number,
-  previous: number,
-  logCoshCurrent: number,
-  logCoshPrevious: number,
-): number {
-  const delta = current - previous;
-  if (Math.abs(delta) < SMALL_DELTA) {
-    return Math.tanh((current + previous) * 0.5);
+/** tanh with first-order antiderivative anti-aliasing. */
+class Shaper {
+  private previous = 0;
+  private previousLogCosh = 0;
+
+  process(value: number): number {
+    const current = logCosh(value);
+    const delta = value - this.previous;
+    const output =
+      Math.abs(delta) < SMALL_DELTA
+        ? Math.tanh((value + this.previous) * 0.5)
+        : (current - this.previousLogCosh) / delta;
+    this.previous = value;
+    this.previousLogCosh = current;
+    return output;
   }
-  return (logCoshCurrent - logCoshPrevious) / delta;
+
+  reset(): void {
+    this.previous = 0;
+    this.previousLogCosh = 0;
+  }
 }
 
 function logCosh(value: number): number {

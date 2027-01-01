@@ -4,6 +4,9 @@ const DETECTOR_SECONDS = 0.008;
 const KNEE_DB = 6;
 const MAX_MAKEUP_DB = 3;
 const EPSILON = 1e-9;
+// A PA is limited per band: a loud 808 must not pull the vocals down with it.
+const BASS_HZ = 130;
+const BASS_IGNORE = 0.65;
 
 export interface CompressorSettings {
   amount: number;
@@ -20,6 +23,9 @@ export class Compressor {
   private releaseCoefficient = 0;
   private detectorCoefficient = 0;
   private detector = 0;
+  private bassCoefficient = 0;
+  private bassLeft = 0;
+  private bassRight = 0;
   private smoothedGain = 1;
   private makeupGain = 1;
 
@@ -31,6 +37,7 @@ export class Compressor {
     this.attackCoefficient = 1 - Math.exp(-1 / (ATTACK_SECONDS * sampleRate));
     this.releaseCoefficient = 1 - Math.exp(-1 / (RELEASE_SECONDS * sampleRate));
     this.detectorCoefficient = 1 - Math.exp(-1 / (DETECTOR_SECONDS * sampleRate));
+    this.bassCoefficient = 1 - Math.exp((-2 * Math.PI * BASS_HZ) / sampleRate);
   }
 
   configure(settings: CompressorSettings): void {
@@ -44,6 +51,8 @@ export class Compressor {
   reset(): void {
     this.smoothedGain = 1;
     this.detector = 0;
+    this.bassLeft = 0;
+    this.bassRight = 0;
   }
 
   processBlock(
@@ -59,7 +68,11 @@ export class Compressor {
     for (let index = offset; index < offset + length; index += 1) {
       const leftSample = left[index]!;
       const rightSample = right[index]!;
-      const power = (leftSample * leftSample + rightSample * rightSample) * 0.5;
+      this.bassLeft += (leftSample - this.bassLeft) * this.bassCoefficient;
+      this.bassRight += (rightSample - this.bassRight) * this.bassCoefficient;
+      const keyLeft = leftSample - this.bassLeft * BASS_IGNORE;
+      const keyRight = rightSample - this.bassRight * BASS_IGNORE;
+      const power = (keyLeft * keyLeft + keyRight * keyRight) * 0.5;
       this.detector += (power - this.detector) * detectorCoefficient;
       const levelDb = 20 * Math.log10(Math.sqrt(Math.max(0, this.detector)) + EPSILON);
       let reductionDb = 0;

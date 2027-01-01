@@ -23,6 +23,11 @@ type LoopbackCapture = {
   stop: () => void;
   /** Clubify fork: delivery and drop counters, including tap ring overflows. */
   stats?: () => LoopbackCaptureStats;
+  /**
+   * Clubify fork: linear gain (0..1) the source app applies after the tap point,
+   * or null when the capture path does not report one.
+   */
+  sourceVolume?: () => number | null;
   /** Capture the default system output, or pass excludeProcessId to mix playback streams outside that process tree across devices. Linux skips streams whose ownership cannot be determined. */
   startSystemAudio: (callback: (chunk: Buffer) => void, excludeProcessId?: number) => void;
   /**
@@ -64,6 +69,8 @@ type AudioOutput = {
   stats: () => AudioOutputStats;
   /** Clears underrun/overrun counters when real playback starts. */
   resetStats: () => void;
+  /** Clickless 0..1 gain applied after the ring, so changes are immediate. */
+  setVolume: (gain: number) => void;
   stop: () => void;
   readonly isOpen: boolean;
 };

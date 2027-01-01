@@ -203,6 +203,15 @@ onBeforeUnmount(() => engine.disconnect());
           @change="(value) => engine.setEffects({ bassDb: value })"
         />
         <RangeSlider
+          label="Sub weight"
+          :value="effects.subHarmonics"
+          :min="0"
+          :max="1"
+          :step="0.01"
+          :display="formatPercent"
+          @change="(value) => engine.setEffects({ subHarmonics: value })"
+        />
+        <RangeSlider
           label="Saturation"
           :value="effects.saturation"
           :min="0"
@@ -296,6 +305,10 @@ onBeforeUnmount(() => engine.disconnect());
           <StatTile
             label="Auto gain"
             :value="`${status.autoGainDb > 0 ? '+' : ''}${status.autoGainDb} dB`"
+          />
+          <StatTile
+            label="Spotify volume"
+            :value="status.sourceVolume === null ? 'n/a' : formatPercent(status.sourceVolume)"
           />
           <StatTile label="Underruns" :value="String(status.underruns)" />
           <StatTile label="Overruns" :value="String(status.overruns)" />

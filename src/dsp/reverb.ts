@@ -1,14 +1,26 @@
-const LINE_TIMES_MS = [29.7, 37.1, 41.1, 43.7, 47.3, 53.9, 59.1, 61.7];
-const DIFFUSION_TIMES_MS = [4.77, 3.59, 2.79, 1.93];
+import { Allpass } from "./allpass.js";
+
+const LINE_TIMES_MS = [
+  29.3, 31.9, 34.7, 37.1, 40.3, 43.3, 46.1, 49.9, 53.3, 56.9, 60.1, 64.3, 68.9, 73.1, 78.7, 83.9,
+];
+const DIFFUSION_TIMES_MS = [
+  [4.77, 7.13, 10.7, 13.9],
+  [5.21, 6.79, 11.3, 13.1],
+];
 const DIFFUSION_GAIN = 0.62;
-const INPUT_GAIN = 0.16;
 const MAX_PREDELAY_MS = 60;
-const MAX_DAMPING = 0.85;
-const MAX_SIZE_SCALE = 1.3;
-const MODULATION_DEPTH_MS = 0.35;
+const MIN_SIZE_SCALE = 0.7;
+const SIZE_SCALE_RANGE = 0.6;
+const MAX_SIZE_SCALE = MIN_SIZE_SCALE + SIZE_SCALE_RANGE;
+const MODULATION_DEPTH_MS = 0.3;
 const DELAY_SMOOTHING = 0.001;
 const PREDELAY_SMOOTHING = 0.0006;
 const MOD_TABLE_SIZE = 2_048;
+/** Concrete barely absorbs bass, so the low end of a club rings longer. */
+const BASS_RATIO = 1.35;
+const BASS_HZ = 220;
+const MAX_DAMPING_HZ = 13_000;
+const DAMPING_RANGE = 0.82;
 
 const MOD_TABLE = buildModulationTable();
 
@@ -22,25 +34,31 @@ export interface ReverbSettings {
 class DelayLine {
   private readonly buffer: Float32Array;
   private index = 0;
+  private bassState = 0;
   private dampState = 0;
-  private feedback = 0.8;
+  private midGain = 0.8;
+  private bassExtra = 0;
   private dampCoefficient = 0.6;
   private targetDelay: number;
   private smoothedDelay: number;
   private readonly depth: number;
-  private phase = 0;
+  private readonly bassCoefficient: number;
+  private phase: number;
   private readonly phaseIncrement: number;
 
-  constructor(maxDelay: number, sampleRate: number, lfoHz: number) {
+  constructor(maxDelay: number, sampleRate: number, lfoHz: number, phase: number) {
     this.depth = Math.max(1, Math.round((MODULATION_DEPTH_MS / 1_000) * sampleRate));
     this.buffer = new Float32Array(maxDelay + this.depth + 2);
     this.targetDelay = maxDelay;
     this.smoothedDelay = maxDelay;
+    this.phase = phase * MOD_TABLE_SIZE;
     this.phaseIncrement = (lfoHz * MOD_TABLE_SIZE) / sampleRate;
+    this.bassCoefficient = 1 - Math.exp((-2 * Math.PI * BASS_HZ) / sampleRate);
   }
 
-  configure(feedback: number, dampCoefficient: number, delay: number): void {
-    this.feedback = feedback;
+  configure(midGain: number, bassGain: number, dampCoefficient: number, delay: number): void {
+    this.midGain = midGain;
+    this.bassExtra = bassGain - midGain;
     this.dampCoefficient = dampCoefficient;
     const maxDelay = this.buffer.length - this.depth - 2;
     this.targetDelay = Math.min(maxDelay, Math.max(1, delay));
@@ -50,125 +68,109 @@ class DelayLine {
     this.smoothedDelay += (this.targetDelay - this.smoothedDelay) * DELAY_SMOOTHING;
     this.phase += this.phaseIncrement;
     if (this.phase >= MOD_TABLE_SIZE) this.phase -= MOD_TABLE_SIZE;
-    const modulation =
-      (MOD_TABLE[Math.floor(this.phase)]! * 0.5 + 0.5) * this.depth;
+    const modulation = (MOD_TABLE[Math.floor(this.phase)]! * 0.5 + 0.5) * this.depth;
     const size = this.buffer.length;
     let position = this.index - this.smoothedDelay - modulation;
     if (position < 0) position += size;
     if (position >= size) position -= size;
     const first = Math.floor(position);
-    const second = (first + 1) % size;
+    const second = first + 1 >= size ? 0 : first + 1;
     const fraction = position - first;
     const a = this.buffer[first]!;
-    const b = this.buffer[second]!;
-    return a + (b - a) * fraction;
+    return a + (this.buffer[second]! - a) * fraction;
   }
 
-  write(input: number, feedbackMix: number): void {
-    this.buffer[this.index] = input + feedbackMix * this.feedback;
+  /** Loop loss per pass: longest in the bass, shortest in the treble. */
+  decay(sample: number): number {
+    this.bassState += (sample - this.bassState) * this.bassCoefficient;
+    const shaped = sample * this.midGain + this.bassState * this.bassExtra;
+    this.dampState += (shaped - this.dampState) * this.dampCoefficient;
+    return this.dampState;
+  }
+
+  write(value: number): void {
+    this.buffer[this.index] = value;
     this.index += 1;
     if (this.index >= this.buffer.length) this.index = 0;
   }
 
-  damp(sample: number): number {
-    this.dampState += (sample - this.dampState) * this.dampCoefficient;
-    return this.dampState;
-  }
-
   reset(): void {
     this.buffer.fill(0);
+    this.bassState = 0;
     this.dampState = 0;
     this.index = 0;
-    this.phase = 0;
     this.smoothedDelay = this.targetDelay;
   }
 }
 
-class Allpass {
-  private readonly buffer: Float32Array;
-  private index = 0;
-
-  constructor(length: number) {
-    this.buffer = new Float32Array(Math.max(1, length));
-  }
-
-  process(input: number): number {
-    const stored = this.buffer[this.index]!;
-    const output = -input + stored;
-    this.buffer[this.index] = input + stored * DIFFUSION_GAIN;
-    this.index += 1;
-    if (this.index >= this.buffer.length) this.index = 0;
-    return output;
-  }
-
-  reset(): void {
-    this.buffer.fill(0);
-    this.index = 0;
-  }
-}
-
+/** Sixteen-line feedback delay network with a true stereo input. */
 export class Reverb {
   private lines: DelayLine[] = [];
-  private diffusion: Allpass[] = [];
-  private predelay: Float32Array;
+  private diffusion: Allpass[][] = [];
+  private predelay: [Float32Array, Float32Array] = [new Float32Array(1), new Float32Array(1)];
   private predelayIndex = 0;
   private predelayTarget = 0;
   private predelayCurrent = 0;
   private sampleRate = 0;
-  private size = 0.6;
-  private damping = 0.45;
-  private readonly lineVector = new Float64Array(LINE_TIMES_MS.length);
+  private inputGain = 0;
+  private readonly vector = new Float64Array(LINE_TIMES_MS.length);
 
   constructor(sampleRate: number) {
-    this.predelay = new Float32Array(1);
-    this.configure({ size: this.size, damping: this.damping, sampleRate });
+    this.configure({ size: 0.6, damping: 0.45, sampleRate });
   }
 
   private build(sampleRate: number): void {
-    this.lines = LINE_TIMES_MS.map((ms, line) => {
-      const maxDelay = Math.round((ms / 1_000) * sampleRate * MAX_SIZE_SCALE) + 1;
-      return new DelayLine(maxDelay, sampleRate, 0.13 + line * 0.021);
-    });
-    this.diffusion = DIFFUSION_TIMES_MS.map(
-      (ms) => new Allpass(Math.max(1, Math.round((ms / 1_000) * sampleRate))),
+    const count = LINE_TIMES_MS.length;
+    const frames = (ms: number) => Math.max(1, Math.round((ms / 1_000) * sampleRate));
+    this.lines = LINE_TIMES_MS.map(
+      (ms, line) =>
+        new DelayLine(frames(ms * MAX_SIZE_SCALE) + 1, sampleRate, 0.13 + line * 0.017, line / count),
     );
-    this.predelay = new Float32Array(Math.max(1, Math.round((MAX_PREDELAY_MS / 1_000) * sampleRate)));
-    this.predelayTarget = Math.min(
-      this.predelay.length - 1,
-      Math.round((20 / 1_000) * sampleRate),
+    this.diffusion = DIFFUSION_TIMES_MS.map((times) =>
+      times.map((ms) => new Allpass(frames(ms), DIFFUSION_GAIN)),
     );
-    this.predelayCurrent = this.predelayTarget;
+    const predelayFrames = frames(MAX_PREDELAY_MS) + 2;
+    this.predelay = [new Float32Array(predelayFrames), new Float32Array(predelayFrames)];
     this.predelayIndex = 0;
     this.sampleRate = sampleRate;
   }
 
   configure(settings: ReverbSettings): void {
-    if (settings.sampleRate !== this.sampleRate) this.build(settings.sampleRate);
-    this.size = Math.min(0.95, Math.max(0.2, settings.size));
-    this.damping = Math.min(1, Math.max(0, settings.damping));
+    const rebuilt = settings.sampleRate !== this.sampleRate;
+    if (rebuilt) this.build(settings.sampleRate);
+    const size = Math.min(0.95, Math.max(0.2, settings.size));
+    const damping = Math.min(1, Math.max(0, settings.damping));
     this.predelayTarget = Math.min(
-      this.predelay.length - 1,
+      this.predelay[0].length - 2,
       Math.max(0, Math.round(((settings.predelayMs ?? 20) / 1_000) * this.sampleRate)),
     );
+    if (rebuilt) this.predelayCurrent = this.predelayTarget;
 
-    const scale = 0.7 + this.size * 0.6;
-    const rt60 = 0.4 + this.size * 1.8;
-    const dampCoefficient = 1 - (0.05 + this.damping * MAX_DAMPING);
+    const scale = MIN_SIZE_SCALE + size * SIZE_SCALE_RANGE;
+    const rt60 = 0.35 + size * 1.7;
+    const dampingHz = MAX_DAMPING_HZ * (1 - DAMPING_RANGE * damping);
+    const dampCoefficient = 1 - Math.exp((-2 * Math.PI * dampingHz) / this.sampleRate);
+    let loss = 0;
     for (let line = 0; line < this.lines.length; line += 1) {
-      const delaySeconds = (LINE_TIMES_MS[line]! * scale) / 1_000;
-      const feedback = Math.pow(10, (-3 * delaySeconds) / rt60);
+      const seconds = (LINE_TIMES_MS[line]! * scale) / 1_000;
+      const midGain = Math.pow(10, (-3 * seconds) / rt60);
+      const bassGain = Math.pow(10, (-3 * seconds) / (rt60 * BASS_RATIO));
+      loss += 1 - midGain * midGain;
       this.lines[line]!.configure(
-        feedback,
+        midGain,
+        bassGain,
         dampCoefficient,
-        Math.round(delaySeconds * this.sampleRate),
+        Math.round(seconds * this.sampleRate),
       );
     }
+    // Unit energy for any decay time: size changes the room, not its level.
+    this.inputGain = Math.sqrt((2 * loss) / this.lines.length / this.lines.length);
   }
 
   reset(): void {
     for (const line of this.lines) line.reset();
-    for (const allpass of this.diffusion) allpass.reset();
-    this.predelay.fill(0);
+    for (const channel of this.diffusion) for (const allpass of channel) allpass.reset();
+    for (const buffer of this.predelay) buffer.fill(0);
     this.predelayIndex = 0;
     this.predelayCurrent = this.predelayTarget;
   }
@@ -181,47 +183,51 @@ export class Reverb {
     offset: number,
     length: number,
   ): void {
-    const lines = this.lines;
-    const diffusion = this.diffusion;
-    const vector = this.lineVector;
-    const predelay = this.predelay;
-    const predelaySize = predelay.length;
-    const normalization = 1 / Math.sqrt(lines.length);
+    const { lines, vector } = this;
+    const count = lines.length;
+    const [predelayLeft, predelayRight] = this.predelay;
+    const predelaySize = predelayLeft.length;
+    const normalization = 1 / Math.sqrt(count);
 
     for (let index = offset; index < offset + length; index += 1) {
-      const input = (sendLeft[index]! + sendRight[index]!) * 0.5 * INPUT_GAIN;
-      predelay[this.predelayIndex] = input;
+      predelayLeft[this.predelayIndex] = sendLeft[index]!;
+      predelayRight[this.predelayIndex] = sendRight[index]!;
       this.predelayCurrent += (this.predelayTarget - this.predelayCurrent) * PREDELAY_SMOOTHING;
       const whole = Math.floor(this.predelayCurrent);
       const fraction = this.predelayCurrent - whole;
       const newer = (this.predelayIndex - whole + predelaySize) % predelaySize;
-      const older = (newer - 1 + predelaySize) % predelaySize;
-      let diffused = predelay[newer]! * (1 - fraction) + predelay[older]! * fraction;
+      const older = newer === 0 ? predelaySize - 1 : newer - 1;
+      let inputLeft = predelayLeft[newer]! * (1 - fraction) + predelayLeft[older]! * fraction;
+      let inputRight = predelayRight[newer]! * (1 - fraction) + predelayRight[older]! * fraction;
       this.predelayIndex += 1;
       if (this.predelayIndex >= predelaySize) this.predelayIndex = 0;
 
-      for (const allpass of diffusion) diffused = allpass.process(diffused);
+      for (const allpass of this.diffusion[0]!) inputLeft = allpass.process(inputLeft);
+      for (const allpass of this.diffusion[1]!) inputRight = allpass.process(inputRight);
+      inputLeft *= this.inputGain;
+      inputRight *= this.inputGain;
 
       let left = 0;
       let right = 0;
-      for (let line = 0; line < lines.length; line += 1) {
+      for (let line = 0; line < count; line += 1) {
         const output = lines[line]!.read();
-        vector[line] = lines[line]!.damp(output);
-        if ((line & 1) === 0) {
-          left += output;
-        } else {
-          right += output;
-        }
+        vector[line] = lines[line]!.decay(output);
+        // Alternating signs keep the lines from summing into a comb.
+        const signed = (line & 2) === 0 ? output : -output;
+        if ((line & 1) === 0) left += signed;
+        else right += signed;
       }
 
       hadamard(vector);
 
-      for (let line = 0; line < lines.length; line += 1) {
-        lines[line]!.write(diffused, vector[line]! * normalization);
+      for (let line = 0; line < count; line += 1) {
+        const input = (line & 1) === 0 ? inputLeft : inputRight;
+        const signed = (line & 4) === 0 ? input : -input;
+        lines[line]!.write(signed + vector[line]! * normalization);
       }
 
-      wetLeft[index] = wetLeft[index]! + left * 0.5;
-      wetRight[index] = wetRight[index]! + right * 0.5;
+      wetLeft[index] = wetLeft[index]! + left;
+      wetRight[index] = wetRight[index]! + right;
     }
   }
 }

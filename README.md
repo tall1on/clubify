@@ -44,13 +44,14 @@ The tap measures Spotify's real render rate (often 44.1 kHz) and resamples it to
 
 Pick a preset and adjust **bass**, **saturation**, and **room** to taste. **Bypass** instantly turns the effects off so you can compare. Settings are saved automatically.
 
-The tap captures Spotify's stream **before Windows mixer volume**. Use Spotify's own volume slider or the volume of Clubify's output device; the Windows per-app/device input volume does not change Clubify's captured level.
+**Spotify's own volume slider controls the loudness**, just like without Clubify, and so does Spotify's entry in the Windows volume mixer. The volume is applied after the effects, so the club sounds the same when you turn it down.
 
 ## Presets
 
 | Preset | Sound |
 | --- | --- |
-| **Afterhours** | Hollow concrete room, horn-loaded PA, distant sub. The default. |
+| **Hip-Hop Club** | Deep 808s with an extra octave below the kick, clear vocals, a packed floor around you. The default. |
+| **Afterhours** | Hollow concrete room, horn-loaded PA, distant sub. |
 | **Nightclub** | Warm low end, moderate drive, smooth velvet room. |
 | **Deep House** | Deeper bass, long tail, gentle compression. |
 | **Festival** | Loud, forward, heavily glued together. |
@@ -60,7 +61,7 @@ The tap captures Spotify's stream **before Windows mixer volume**. Use Spotify's
 <details>
 <summary><strong>Fine tuning</strong></summary>
 
-Main controls: bass, saturation, room level, room distance, compression, output gain, preset selection, and bypass.
+Main controls: bass, sub weight (an octave-down synth for kicks and basslines), saturation, room level, room distance, compression, output gain, preset selection, and bypass.
 
 Additional controls: input trim, bass corner, low-mid scoop and frequency, PA presence and frequency, air damping, stereo width, early reflections, reverb size, damping, predelay and ducking, compressor threshold and ratio, safety buffer, auto level, and output device.
 
@@ -78,7 +79,7 @@ The safety buffer defaults to 48 ms. Raise it if the machine underruns, or lower
 
 **Does Clubify still need VB-CABLE?** No. The tap silences Spotify without one. VB-CABLE is only a fallback if your security software blocks the tap.
 
-**Why doesn't the Windows volume mixer change Clubify's level?** The tap reads Spotify's stream before Windows applies per-app and device volume. Use Spotify's own volume or the volume of Clubify's output device. This keeps the DSP input consistent and avoids double volume changes.
+**Spotify's volume slider does nothing.** Restart Spotify once after updating Clubify so the current tap is loaded. The **Spotify volume** tile in the UI should follow the slider; it shows *n/a* with the VB-CABLE fallback, where auto level can partly undo the slider.
 
 **Why is there a short silence when playback starts?** Clubify measures Spotify's real render rate for about 0.6 s and sets up resampling before it plays processed audio.
 
@@ -105,7 +106,7 @@ Spotify is open but nothing is playing, or the process name is different. Press 
 The tap is not silencing Spotify. Open the UI: if the status says **Spotify is not silenced**, allow Clubify in Windows Security or your antivirus, restart Spotify, and reopen Clubify. The VB-CABLE fallback always works.
 
 **Audio is too quiet or too loud**
-The tap is pre-mixer, so use Spotify's own volume or the output device volume. Auto level adapts slowly by design; use input trim for manual gain and output gain for the final level, or disable auto level.
+Use Spotify's volume slider or the output device volume. Auto level adapts slowly by design; use input trim for manual gain and output gain for the final level, or disable auto level.
 
 **Clicks, dropouts, or stuttering**
 Raise the safety buffer, close CPU-heavy applications, or choose a different output device. With the tap, 32–48 ms is a good starting point.
@@ -114,7 +115,7 @@ Raise the safety buffer, close CPU-heavy applications, or choose a different out
 The app starts in the tray. Left-click the tray icon, near the clock.
 
 **Spotify sounds gritty, dull, or distorted**
-Set Spotify's volume to 100% and control loudness in Clubify, set Spotify normalization to *Normal* or off, and disable Spotify's equalizer. If the tap falls back to process loopback, follow [Best quality with Spotify Lossless](#best-quality-with-spotify-lossless).
+Set Spotify normalization to *Normal* or off, and disable Spotify's equalizer. If the tap falls back to process loopback, follow [Best quality with Spotify Lossless](#best-quality-with-spotify-lossless).
 
 ## Best quality with Spotify Lossless
 
@@ -123,7 +124,7 @@ Set Spotify's volume to 100% and control loudness in Clubify, set Spotify normal
 
 The tap captures Spotify's render stream at its native rate (often 44.1 kHz) and resamples to Clubify's output rate, so matching Windows device rates is optional. For the VB-CABLE fallback (and for the shortest possible path), matching rates still helps:
 
-1. Set Spotify to **Lossless**, volume **100%**, normalization **Normal** or off, and disable its equalizer.
+1. Set Spotify to **Lossless**, normalization **Normal** or off, and disable its equalizer.
 2. Open Windows **Settings → System → Sound**.
 3. If you use the VB-CABLE fallback, set **CABLE Input** (the Spotify output) to the same rate as your headphones, for example **24-bit, 44100 Hz**.
 4. Set the headphones/speakers device to a rate you like; 44.1 kHz is the shortest path, 48 kHz is also fine with the tap.
@@ -139,7 +140,7 @@ With the tap, Spotify's stream stays in float32 through the DSP; Clubify only re
 
 - Windows x64 only for the supported capture path.
 - The Spotify tap injects a small DLL into the local Spotify process. Antivirus/EDR may block it, Spotify updates may break it, and the DLL stays loaded until Spotify restarts (so updates may ask you to restart Spotify). The process-loopback fallback with a virtual cable remains available.
-- The tap captures before Windows per-app and device volume; use Spotify's own volume or Clubify's output device volume.
+- The tap captures before Windows applies Spotify's volume, so the DSP always gets the full-level signal. Clubify applies the slider and mixer volume to its output.
 - Spotify is detected by process name, not the Spotify Web API. No login or account access is involved.
 - There is a small delay (tens of milliseconds) between Spotify and what you hear, so Clubify is not suited for watching video.
 - Spotify's normalized loudness is applied before capture. Clubify cannot recover peaks removed by Spotify's *Loud* limiter, so use *Normal* or off for lossless listening.

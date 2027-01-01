@@ -54,6 +54,19 @@ export class SpotifyCapture {
     }
   }
 
+  /**
+   * Linear gain of Spotify's own volume slider and its Windows mixer entry.
+   * Windows applies both after the tap point, so tapped samples never contain
+   * them. Null for process loopback and for an older injected DLL.
+   */
+  sourceVolume(): number | null {
+    try {
+      return this.capture?.sourceVolume?.() ?? null;
+    } catch {
+      return null;
+    }
+  }
+
   get supportsFloat32(): boolean {
     return loopback.supportsFloat32 === true;
   }

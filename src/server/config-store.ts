@@ -72,17 +72,25 @@ export function loadConfig(): AppConfig {
   try {
     const raw = JSON.parse(readFileSync(path, "utf8")) as Partial<AppConfig>;
     const customPresets = loadCustomPresets();
+    const builtIn = raw.presetId ? getPreset(raw.presetId) : undefined;
     const preset = raw.presetId
-      ? getPreset(raw.presetId) ?? customPresets.find((candidate) => candidate.id === raw.presetId)
+      ? builtIn ?? customPresets.find((candidate) => candidate.id === raw.presetId)
       : undefined;
     const baseEffects =
       raw.presetId && !preset
         ? neutralEffects()
         : (preset?.params ?? fallback.effects);
-    const effects = clampParams({
-      ...baseEffects,
-      ...(raw.effects ?? {}),
-    });
+    // A built-in preset is always stored unmodified (any edit switches to
+    // "custom"), so take its current tuning instead of the copy saved by an
+    // older version. Only the bypass state belongs to the user.
+    const effects = clampParams(
+      builtIn
+        ? {
+            ...builtIn.params,
+            effectsEnabled: raw.effects?.effectsEnabled ?? builtIn.params.effectsEnabled,
+          }
+        : { ...baseEffects, ...(raw.effects ?? {}) },
+    );
     return {
       presetId: raw.presetId ?? fallback.presetId,
       effects,

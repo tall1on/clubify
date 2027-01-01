@@ -2,7 +2,7 @@
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
         Arc, Mutex, MutexGuard,
     },
@@ -62,6 +62,8 @@ pub struct Mailbox {
     delivered_bytes: AtomicU64,
     dropped_packets: AtomicU64,
     dropped_bytes: AtomicU64,
+    /// Source volume as f32 bits; NaN while the backend does not report one.
+    source_volume: AtomicU32,
 }
 
 impl Mailbox {
@@ -74,6 +76,7 @@ impl Mailbox {
             delivered_bytes: AtomicU64::new(0),
             dropped_packets: AtomicU64::new(0),
             dropped_bytes: AtomicU64::new(0),
+            source_volume: AtomicU32::new(f32::NAN.to_bits()),
         })
     }
 
@@ -131,6 +134,11 @@ impl Mailbox {
         self.dropped_bytes.load(Ordering::Relaxed)
     }
 
+    pub fn source_volume(&self) -> Option<f32> {
+        let gain = f32::from_bits(self.source_volume.load(Ordering::Relaxed));
+        (!gain.is_nan()).then_some(gain)
+    }
+
     pub fn drain(&self) -> VecDeque<Vec<u8>> {
         let mut pending = lock(&self.pending);
         pending.notified = false;
@@ -171,6 +179,13 @@ impl AudioSink {
             self.mailbox.close();
         }
         self.active()
+    }
+
+    /// Publishes the volume the source app applies after the capture point.
+    pub fn set_source_volume(&self, gain: Option<f32>) {
+        self.mailbox
+            .source_volume
+            .store(gain.unwrap_or(f32::NAN).to_bits(), Ordering::Relaxed);
     }
 
     /// Accounts for audio dropped inside a backend before it reached the sink.
@@ -322,6 +337,10 @@ impl Session {
 
     pub fn error(&self) -> Option<String> {
         self.mailbox.error()
+    }
+
+    pub fn source_volume(&self) -> Option<f32> {
+        self.mailbox.source_volume()
     }
 
     pub fn delivery_stats(&self) -> DeliveryStats {

@@ -11,7 +11,7 @@ use std::{
     ffi::c_void,
     ptr,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
         Arc, Mutex,
     },
@@ -57,6 +57,8 @@ const RING_SECONDS: u32 = 1;
 /// without raising an error, so the loop must wake on its own and poll.
 const RENDER_WAIT_MS: u32 = 200;
 const MAX_WAIT_TIMEOUTS: u32 = 10;
+/// Long enough to hide the steps of a dragged slider, short enough to feel live.
+const VOLUME_SMOOTHING_SECONDS: f32 = 0.015;
 
 #[derive(Clone, Debug)]
 pub struct OutputDevice {
@@ -188,6 +190,9 @@ struct OutputState {
     silent_frames: AtomicU64,
     dropped_frames: AtomicU64,
     fatal: Mutex<Option<String>>,
+    /// Target gain as f32 bits, applied after the ring so that a volume change
+    /// is not delayed by the audio already buffered.
+    volume: AtomicU32,
 }
 
 pub struct OutputSession {
@@ -208,6 +213,7 @@ impl OutputSession {
             silent_frames: AtomicU64::new(0),
             dropped_frames: AtomicU64::new(0),
             fatal: Mutex::new(None),
+            volume: AtomicU32::new(1.0f32.to_bits()),
         });
         let (ready, started) = mpsc::sync_channel(1);
         let (finished, completion) = mpsc::channel();
@@ -259,6 +265,14 @@ impl OutputSession {
                 .fetch_add(dropped as u64, Ordering::Relaxed);
         }
         dropped
+    }
+
+    pub fn set_volume(&self, gain: f32) {
+        if gain.is_finite() {
+            self.state
+                .volume
+                .store(gain.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        }
     }
 
     pub fn stats(&self) -> OutputStats {
@@ -432,6 +446,8 @@ fn render_loop(
     let mut scratch = vec![0.0f32; period * CHANNELS as usize];
     let mut result = Ok(());
     let mut timeouts = 0u32;
+    let mut volume = f32::from_bits(state.volume.load(Ordering::Relaxed));
+    let smoothing = 1.0 - (-1.0 / (VOLUME_SMOOTHING_SECONDS * sample_rate as f32)).exp();
     loop {
         let handles = [render_event.0, stop];
         // SAFETY: both handles are owned by this thread for the whole loop.
@@ -473,6 +489,8 @@ fn render_loop(
                     .fetch_add((free - copied) as u64, Ordering::Relaxed);
                 target[copied * CHANNELS as usize..].fill(0.0);
             }
+            let goal = f32::from_bits(state.volume.load(Ordering::Relaxed));
+            apply_volume(target, &mut volume, goal, smoothing);
             let buffer = unsafe { render.GetBuffer(free as u32) }
                 .map_err(|error| format!("Could not get a render buffer: {error}"))?;
             if buffer.is_null() {
@@ -500,6 +518,21 @@ fn render_loop(
         let _ = client.Stop();
     }
     result
+}
+
+fn apply_volume(samples: &mut [f32], volume: &mut f32, goal: f32, smoothing: f32) {
+    if *volume == 1.0 && goal == 1.0 {
+        return;
+    }
+    for frame in samples.chunks_exact_mut(CHANNELS as usize) {
+        *volume += (goal - *volume) * smoothing;
+        for sample in frame {
+            *sample *= *volume;
+        }
+    }
+    if (goal - *volume).abs() < 1e-5 {
+        *volume = goal;
+    }
 }
 
 /// Enumerates active render endpoints with their friendly name and mix format.
@@ -755,6 +788,19 @@ mod tests {
         let mut out = vec![0.0f32; 300 * CHANNELS as usize];
         assert_eq!(ring.pull(&mut out), 300);
         assert!(out.iter().all(|sample| *sample >= 1.0));
+    }
+
+    #[test]
+    fn volume_glides_to_its_goal_without_a_step() {
+        let mut samples = vec![1.0f32; 48_000 * CHANNELS as usize / 5];
+        let mut volume = 1.0;
+        let smoothing = 1.0 - (-1.0 / (VOLUME_SMOOTHING_SECONDS * 48_000.0)).exp();
+        apply_volume(&mut samples, &mut volume, 0.2, smoothing);
+        assert!(samples[0] > 0.99);
+        assert!(samples.windows(3).all(|w| (w[2] - w[0]).abs() < 0.002));
+        assert_eq!(volume, 0.2);
+        apply_volume(&mut samples[..2], &mut volume, 0.2, smoothing);
+        assert_eq!(volume, 0.2);
     }
 
     #[test]

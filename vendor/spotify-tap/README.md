@@ -15,6 +15,7 @@ The tap is self-contained and host-agnostic: it exports a single `StartTap()` fu
 3. `GetBuffer` records the buffer pointer and the requested frame count for that `this` instance.
 4. `ReleaseBuffer` looks the buffer up, verifies float32 stereo (2 channels, 8-byte block align), and — only while a consumer heartbeat is alive — copies the rendered frames into the shared ring, records a `QueryPerformanceCounter` timestamp next to `write_bytes` through a seqlock, and zeroes the source buffer before delegating to the original method.
 5. Each write signals the named event `Local\SpotifyTapEvent_<pid>_v2`, so a reader blocks on the event instead of polling. A consumer must publish a heartbeat roughly once per second. If it stops, crashes, or never attaches, the hooks pass audio through untouched, so Spotify is never left permanently silent. A watchdog restores the original vtable after a stale heartbeat, so the hook does not remain installed when the consumer exits.
+6. Spotify's volume slider sets the WASAPI stream volume, which Windows applies after `ReleaseBuffer`, so the tapped samples are always at full level. The tap also hooks `IAudioClient::GetCurrentPadding`, which Spotify calls every render period, reads that stream's volume (times the session volume and mute from the Windows mixer) and publishes it as `source_volume`. Consumers should apply it to their own output.
 
 The hook only touches the process's default render endpoint in shared mode, and only supports float32 stereo output. Unsupported formats stop setup with an error code instead of corrupting audio.
 
@@ -93,7 +94,8 @@ The mapping name is `Local\SpotifyTap_<pid>_v2`, where `<pid>` is Spotify's proc
 | 64     | `seq`           | `u64`  | Seqlock over `qpc` + `write_bytes`; odd while the producer updates |
 | 72     | `qpc`           | `u64`  | `QueryPerformanceCounter` value matching the newest `write_bytes` |
 | 80     | `dropped_bytes` | `u64`  | Bytes discarded because the ring was full |
-| 88     | reserved        | bytes  | Zero, 40 bytes |
+| 88     | `source_volume` | `u64`  | Bit 32 set when known; the low 32 bits are then the `f32` linear gain (0..1). Zero while unknown or from an older DLL |
+| 96     | reserved        | bytes  | Zero, 32 bytes |
 | 128    | ring            | bytes  | Raw interleaved float32 stereo PCM |
 
 For a version 1 header the ring starts at offset 64 and the fields at 64..127 do not exist.
@@ -108,7 +110,8 @@ Consumer protocol:
 6. Version 2: open `Local\SpotifyTapEvent_<pid>_v2` with `SYNCHRONIZE` and wait on it instead of polling. The event is auto-reset and signaled after every `write_bytes` publication. A finite wait timeout still detects stale producers.
 7. Version 2: sample `(write_bytes, qpc)` inside the seqlock to measure the producer's real render rate. Divide the frame delta by the `QueryPerformanceCounter` delta (using `QueryPerformanceFrequency`) to get frames per second.
 8. Version 2: read `dropped_bytes` to report frames the producer discarded when a stalled consumer left the ring full.
-9. On shutdown, stop the heartbeat (or set it to `0`). The tap falls back to pass-through within 1.5 s.
+9. Version 2: read `source_volume` and multiply your output by it when bit 32 is set; otherwise use `1.0`. It updates about every 10 ms while Spotify renders.
+10. On shutdown, stop the heartbeat (or set it to `0`). The tap falls back to pass-through within 1.5 s.
 
 The consumer counter is only used to bound the producer: if `write_bytes - read_bytes + incoming` would exceed `capacity`, the frame is dropped rather than blocking Spotify's audio thread. A stalled consumer therefore causes dropped frames, never a hang.
 

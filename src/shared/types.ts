@@ -20,6 +20,7 @@ export interface DspParams {
   inputGainDb: number;
   bassDb: number;
   bassFrequency: number;
+  subHarmonics: number;
   lowMidCutDb: number;
   lowMidFrequency: number;
   presenceDb: number;
@@ -101,6 +102,8 @@ export interface EngineStatus {
   captureDroppedBytes: number;
   lastError: string | null;
   autoGainDb: number;
+  /** Spotify's own volume (0..1) as applied to the output; null if unknown. */
+  sourceVolume: number | null;
   virtualCableDetected: boolean;
   silencingMode: "tap" | "cable" | "none";
   uptimeSec: number;

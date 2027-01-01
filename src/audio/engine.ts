@@ -46,6 +46,10 @@ const RESAMPLER_MARGIN_FRAMES = 64;
 const DRIFT_LIMIT = 0.001;
 const DRIFT_PROPORTIONAL_GAIN = 0.002;
 const DRIFT_INTEGRAL_GAIN = 0.0006;
+// Auto level matches whole tracks, not bars: a faster rise would lift every
+// breakdown and flatten the drop that follows it.
+const AUTO_GAIN_RISE_SECONDS = 10;
+const AUTO_GAIN_FALL_SECONDS = 2.5;
 
 interface CaptureDeliveryStats {
   deliveredPackets: number;
@@ -106,6 +110,7 @@ export class AudioEngine extends EventEmitter {
   private smoothedPower = 0;
   private firstPacketAt = 0;
   private autoGain = 1;
+  private sourceVolume = 1;
   private driftIntegral = 0;
   private smoothedBufferedFrames = 0;
   private driftSettled = true;
@@ -320,6 +325,7 @@ export class AudioEngine extends EventEmitter {
       this.warning = result.warning;
       this.outputError = null;
       this.nativeStats = null;
+      this.output.setVolume(this.sourceVolume);
       this.allocatePumpScratch();
       this.primeOutput();
       this.refreshDevices(true);
@@ -370,6 +376,7 @@ export class AudioEngine extends EventEmitter {
    */
   private pumpOutput(): void {
     if (this.stopping) return;
+    this.followSourceVolume();
     const stats = this.output.stats();
     if (!stats) return;
     this.nativeStats = stats;
@@ -411,6 +418,23 @@ export class AudioEngine extends EventEmitter {
       this.droppedFrames += dropped;
     }
     this.nativeStats = this.output.stats() ?? this.nativeStats;
+  }
+
+  /**
+   * Applies Spotify's volume slider to Clubify's output. It sits behind the DSP
+   * on purpose: in front of it, auto level and the compressor would undo it.
+   * An unknown value keeps the last gain so a capture restart cannot jump to
+   * full volume while buffered audio is still playing.
+   */
+  private followSourceVolume(): void {
+    const volume = this.capture.sourceVolume();
+    if (volume !== null) this.setSourceVolume(volume);
+  }
+
+  private setSourceVolume(volume: number): void {
+    if (volume === this.sourceVolume) return;
+    this.sourceVolume = volume;
+    this.output.setVolume(volume);
   }
 
   private pushSilence(frames: number): void {
@@ -616,6 +640,9 @@ export class AudioEngine extends EventEmitter {
     this.lastTailAt = 0;
     if (this.firstPacketAt === 0) this.firstPacketAt = this.lastCaptureAt;
     if (!this.hasProcessedAudio) {
+      // Loopback audio already contains the volume, and an older tap DLL cannot
+      // report it; neither may inherit the gain of a previous capture.
+      this.setSourceVolume(this.capture.sourceVolume() ?? 1);
       // Startup priming and capture switches are not playback dropouts.
       this.output.resetStats();
       this.nativeStats = null;
@@ -632,7 +659,7 @@ export class AudioEngine extends EventEmitter {
       for (let index = 0; index < frames; index += 1) {
         inputPower += (left[index]! ** 2 + right[index]! ** 2) * 0.5;
       }
-      this.updateAutoGain(Math.sqrt(inputPower / Math.max(1, frames)));
+      this.updateAutoGain(Math.sqrt(inputPower / Math.max(1, frames)), frames);
       const gain = this.autoGain;
       if (gain !== 1) {
         for (let index = 0; index < frames; index += 1) {
@@ -671,7 +698,7 @@ export class AudioEngine extends EventEmitter {
     if (this.queue.frames > surge) this.queue.trimTo(allowance);
   }
 
-  private updateAutoGain(inputRms: number): void {
+  private updateAutoGain(inputRms: number, frames: number): void {
     if (!this.config.autoGain) {
       this.autoGain += (1 - this.autoGain) * 0.05;
       return;
@@ -680,7 +707,9 @@ export class AudioEngine extends EventEmitter {
     const targetRms = 0.1;
     const maxGain = Math.pow(10, MAX_AUTO_GAIN_DB / 20);
     const desired = Math.min(maxGain, Math.max(0.25, targetRms / inputRms));
-    this.autoGain += (desired - this.autoGain) * 0.003;
+    const seconds = desired > this.autoGain ? AUTO_GAIN_RISE_SECONDS : AUTO_GAIN_FALL_SECONDS;
+    this.autoGain +=
+      (desired - this.autoGain) * (1 - Math.exp(-frames / (seconds * this.sampleRate)));
   }
 
   private updateLevel(left: Float32Array, right: Float32Array, frames: number): void {
@@ -855,6 +884,7 @@ export class AudioEngine extends EventEmitter {
       captureDroppedBytes: this.captureStats?.droppedBytes ?? 0,
       lastError,
       autoGainDb: Math.round(20 * Math.log10(this.autoGain) * 10) / 10,
+      sourceVolume: this.capture.sourceVolume(),
       virtualCableDetected: this.virtualCableDetected(),
       silencingMode: this.silencingMode,
       uptimeSec: Math.round((Date.now() - this.startedAt) / 1000),

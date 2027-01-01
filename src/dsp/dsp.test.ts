@@ -6,6 +6,7 @@ import { EarlyReflections } from "./early-reflections.js";
 import { Limiter } from "./limiter.js";
 import { Reverb } from "./reverb.js";
 import { Saturation } from "./saturation.js";
+import { SubHarmonics } from "./sub-harmonics.js";
 import { DspChain } from "./chain.js";
 import {
   DEFAULT_PRESET_ID,
@@ -99,7 +100,61 @@ describe("saturation", () => {
   });
 });
 
+describe("saturation crossover", () => {
+  it("does not notch out the punch of a kick", () => {
+    for (const amount of [0.28, 0.5, 1]) {
+      for (const frequency of [90, 130, 180, 250]) {
+        const saturation = new Saturation(SR);
+        saturation.setAmount(amount);
+        const [left, right] = sine(frequency, 0.02);
+        const inputRms = rms(left, SR / 2);
+        saturation.processBlock(left, right, 0, left.length);
+        expect(20 * Math.log10(rms(left, SR / 2) / inputRms)).toBeGreaterThan(-1);
+      }
+    }
+  });
+});
+
+describe("sub harmonics", () => {
+  function level(samples: Float32Array, frequency: number): number {
+    let re = 0;
+    let im = 0;
+    for (let index = SR / 2; index < SR; index += 1) {
+      re += samples[index]! * Math.cos((2 * Math.PI * frequency * index) / SR);
+      im += samples[index]! * Math.sin((2 * Math.PI * frequency * index) / SR);
+    }
+    return Math.hypot(re, im) / (SR / 4);
+  }
+
+  it("adds a tone one octave below a kick and leaves vocals alone", () => {
+    const sub = new SubHarmonics(SR);
+    sub.setAmount(1);
+    const [kick, kickRight] = sine(84, 0.3);
+    expect(level(kick, 42)).toBeLessThan(0.001);
+    sub.processBlock(kick, kickRight, 0, SR);
+    expect(level(kick, 42)).toBeGreaterThan(0.05);
+
+    const vocals = new SubHarmonics(SR);
+    vocals.setAmount(1);
+    const [voice, voiceRight] = sine(1_000, 0.3);
+    vocals.processBlock(voice, voiceRight, 0, SR);
+    expect(level(voice, 500)).toBeLessThan(0.001);
+  });
+});
+
 describe("compressor", () => {
+  it("reacts less to an 808 than to a vocal of the same level", () => {
+    const gain = (frequency: number) => {
+      const compressor = new Compressor(SR);
+      compressor.configure({ amount: 1, thresholdDb: -24, ratio: 4, sampleRate: SR });
+      const [left, right] = sine(frequency, 0.4);
+      const before = rms(left, SR / 2);
+      compressor.processBlock(left, right, 0, SR);
+      return 20 * Math.log10(rms(left, SR / 2) / before);
+    };
+    expect(gain(50)).toBeGreaterThan(gain(1_000) + 3);
+  });
+
   it("reduces a loud constant signal", () => {
     const compressor = new Compressor(SR);
     compressor.configure({
@@ -172,26 +227,35 @@ describe("reverb", () => {
 });
 
 describe("early reflections", () => {
-  it("emits discrete taps across the first 50 ms", () => {
+  function impulse(channel: "left" | "right"): [Float32Array, Float32Array] {
+    const frames = SR / 5;
     const reflections = new EarlyReflections(SR);
-    const sendLeft = new Float32Array(SR / 10);
-    const sendRight = new Float32Array(SR / 10);
-    const wetLeft = new Float32Array(SR / 10);
-    const wetRight = new Float32Array(SR / 10);
-    sendLeft[0] = 1;
-    sendRight[0] = 1;
-    reflections.process(sendLeft, sendRight, wetLeft, wetRight, 0, sendLeft.length);
-    const tapEnergy = (ms: number) => {
-      const at = Math.round((ms / 1_000) * SR);
-      let energy = 0;
-      for (let index = Math.max(0, at - 2); index < at + 3; index += 1) {
-        energy += wetLeft[index]! ** 2 + wetRight[index]! ** 2;
-      }
-      return energy;
-    };
-    expect(tapEnergy(7)).toBeGreaterThan(0);
-    expect(tapEnergy(43)).toBeGreaterThan(0);
-    expect(tapEnergy(2)).toBeLessThan(tapEnergy(7));
+    const sendLeft = new Float32Array(frames);
+    const sendRight = new Float32Array(frames);
+    const wetLeft = new Float32Array(frames);
+    const wetRight = new Float32Array(frames);
+    (channel === "left" ? sendLeft : sendRight)[0] = 1;
+    reflections.process(sendLeft, sendRight, wetLeft, wetRight, 0, frames);
+    return [wetLeft, wetRight];
+  }
+  const energy = (samples: Float32Array, fromMs: number, toMs: number) =>
+    samples
+      .slice(Math.round((fromMs / 1_000) * SR), Math.round((toMs / 1_000) * SR))
+      .reduce((sum, sample) => sum + sample * sample, 0);
+
+  it("arrive after the direct sound and end with the rear-wall slap", () => {
+    const [left] = impulse("left");
+    expect(energy(left, 0, 5.5)).toBe(0);
+    expect(energy(left, 6, 40)).toBeGreaterThan(0.05);
+    expect(energy(left, 65, 100)).toBeGreaterThan(0.005);
+    expect(energy(left, 150, 200)).toBeLessThan(1e-6);
+  });
+
+  it("reach both ears differently", () => {
+    const [left, right] = impulse("left");
+    const difference = left.map((sample, index) => sample - right[index]!);
+    expect(energy(right, 0, 200)).toBeGreaterThan(0.05);
+    expect(energy(difference, 0, 200)).toBeGreaterThan(energy(left, 0, 200) * 0.5);
   });
 });
 
@@ -202,13 +266,15 @@ describe("presets", () => {
     }
   });
 
-  it("defaults to the afterhours preset", () => {
+  it("defaults to the hip-hop preset", () => {
+    expect(DEFAULT_PRESET_ID).toBe("hip-hop");
     expect(getPreset(DEFAULT_PRESET_ID)).toBeDefined();
     expect(defaultEffects()).toEqual(getPreset(DEFAULT_PRESET_ID)!.params);
   });
 
   it("uses neutral values for new fields in old custom configs", () => {
     const neutral = neutralEffects();
+    expect(neutral.subHarmonics).toBe(0);
     expect(neutral.width).toBe(1);
     expect(neutral.distance).toBe(0);
     expect(neutral.lowMidCutDb).toBe(0);
@@ -291,6 +357,28 @@ describe("chain", () => {
       expect(finite).toBe(true);
       expect(maxPeak).toBeLessThanOrEqual(1.0001);
       expect(chain.latencyFrames).toBeGreaterThan(0);
+    }
+  });
+
+  it("puts the bass into the room, not only the vocals", () => {
+    const params = getPreset("hip-hop")!.params;
+    for (const frequency of [63, 1_000]) {
+      const wet = new DspChain(SR, params, 256);
+      const dry = new DspChain(SR, { ...params, reverbMix: 0 }, 256);
+      const [wetLeft, wetRight] = sine(frequency, 0.02);
+      const [dryLeft, dryRight] = sine(frequency, 0.02);
+      // Stop the tone after 0.5 s and compare what is left 100 ms later.
+      for (const channel of [wetLeft, wetRight, dryLeft, dryRight]) channel.fill(0, SR / 2);
+      for (let start = 0; start + 256 <= SR; start += 256) {
+        wet.processBlock(wetLeft.subarray(start), wetRight.subarray(start), 256);
+        dry.processBlock(dryLeft.subarray(start), dryRight.subarray(start), 256);
+      }
+      const tail = (samples: Float32Array) => rms(samples.slice(SR * 0.6, SR * 0.7), 0);
+      const playing = rms(dryLeft.slice(SR * 0.3, SR * 0.5), 0);
+      const tailDb = 20 * Math.log10(tail(wetLeft) / playing);
+      expect(tailDb).toBeGreaterThan(-24);
+      expect(tailDb).toBeLessThan(-6);
+      expect(tail(dryLeft)).toBeLessThan(tail(wetLeft) * 0.2);
     }
   });
 
